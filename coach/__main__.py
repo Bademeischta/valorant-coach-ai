@@ -1,4 +1,4 @@
-"""Kommandozeile: `python -m coach serve | analyze | ingest-pro | pro-list`."""
+"""Kommandozeile für Training, Analyse und Web-App."""
 
 from __future__ import annotations
 
@@ -47,9 +47,22 @@ def cmd_analyze(args: argparse.Namespace) -> None:
     md_path = out / "report.md"
     md_path.write_text(to_markdown(result), encoding="utf-8")
     rep = result["report"]
-    print(f"\n{rep['headline']}\nGesamtwert: {rep['overall_score']}/100 · Niveau: {rep['estimated_level']}")
+    print(f"\n{rep['headline']}")
+    if rep["overall_score"] is not None:
+        print(f"Gesamtwert: {rep['overall_score']}/100 · Niveau: {rep['estimated_level']}")
     print(f"Report: {md_path}\nDaten:  {out / 'result.json'}")
-    print(f"Kosten (geschätzt): ${result['usage'].get('estimated_cost_usd', 0):.2f}")
+
+
+def cmd_train(args: argparse.Namespace) -> None:
+    from coach.local_model import train_model
+    from coach.video.probe import VideoError
+
+    output = args.output or get_settings().local_model_path
+    try:
+        count = train_model(args.manifest, output)
+    except (OSError, ValueError, VideoError) as e:
+        raise SystemExit(f"Training fehlgeschlagen: {e}") from e
+    print(f"Lokales Modell mit {count} annotierten Szenen gespeichert: {output}")
 
 
 def cmd_ingest(args: argparse.Namespace) -> None:
@@ -87,6 +100,11 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--port", type=int, default=8000)
     s.add_argument("--reload", action="store_true")
     s.set_defaults(func=cmd_serve)
+
+    t = sub.add_parser("train", help="Lokales Modell aus annotierten VOD-Szenen trainieren")
+    t.add_argument("manifest", type=Path, help="JSON-Datei mit Trainingsszenen")
+    t.add_argument("--output", type=Path, help="Modellpfad (Standard: data/valorant-model.json)")
+    t.set_defaults(func=cmd_train)
 
     a = sub.add_parser("analyze", help="Ein Gameplay-Video analysieren")
     a.add_argument("video")

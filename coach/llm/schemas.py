@@ -102,12 +102,22 @@ class CategoryRating(BaseModel):
     comment: str = Field(description="Begründung mit Bezug auf konkrete Frames")
 
 
+class Drill(BaseModel):
+    name: str
+    where: str = Field(description="z.B. Range, Deathmatch, Team-Deathmatch, Custom Game, Aim-Trainer, Ranked")
+    duration_min: int
+    focus: Category
+    instructions: str = Field(description="Schritt-für-Schritt-Anleitung")
+
+
 class Mistake(BaseModel):
     description: str = Field(description="Was genau falsch lief (konkret, beobachtbar)")
     severity: Literal["low", "medium", "high"]
     category: Category
     fix: str = Field(description="Konkrete Korrektur, die man im nächsten Match umsetzen kann")
     frame_index: int | None = Field(description="Nummer des Frames, in dem man den Fehler sieht (1-basiert) oder null")
+    why_it_matters: str | None = None
+    drill: Drill | None = None
 
 
 class MomentAnalysis(BaseModel):
@@ -115,7 +125,7 @@ class MomentAnalysis(BaseModel):
     situation_type: SituationType
     outcome: Literal["kill", "multi_kill", "death", "kill_then_death", "survived", "no_engagement", "unclear"]
     side: Side
-    pov_is_player: bool = Field(description="false, wenn hier nur ein Teammate gespectated wird")
+    pov_is_player: bool | None = Field(description="false, wenn hier nur ein Teammate gespectated wird")
     what_happened: str = Field(description="Sachliche Beschreibung des Ablaufs über die Frames hinweg")
     ratings: list[CategoryRating] = Field(description="Nur Kategorien, die hier sinnvoll beurteilbar sind")
     mistakes: list[Mistake]
@@ -152,19 +162,11 @@ class Weakness(BaseModel):
     evidence_moments: list[int] = Field(description="Indizes der Momente (#), die das belegen")
 
 
-class Drill(BaseModel):
-    name: str
-    where: str = Field(description="z.B. Range, Deathmatch, Team-Deathmatch, Custom Game, Aim-Trainer, Ranked")
-    duration_min: int
-    focus: Category
-    instructions: str = Field(description="Schritt-für-Schritt-Anleitung")
-
-
 class CoachingReport(BaseModel):
     headline: str = Field(description="Eine knackige Zeile als Fazit")
     summary: str = Field(description="Zusammenfassung in 4–7 Sätzen")
-    overall_score: int = Field(description="Gesamtwert 1–100")
-    estimated_level: str = Field(description="Geschätzte Rang-Spanne, z.B. 'Gold–Platin'")
+    overall_score: int | None = Field(description="Gesamtwert 1–100")
+    estimated_level: str | None = Field(description="Geschätzte Rang-Spanne, z.B. 'Gold–Platin'")
     category_scores: list[CategoryScore]
     strengths: list[Strength] = Field(description="3–5 Stärken")
     weaknesses: list[Weakness] = Field(description="3–6 Schwächen, nach Priorität sortiert")

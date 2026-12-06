@@ -7,6 +7,7 @@ import logging
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from math import floor
 from pathlib import Path
 from typing import Callable
 
@@ -14,6 +15,8 @@ from coach import __version__
 from coach.config import Settings, get_settings
 from coach.llm import prompts, schemas
 from coach.llm.backend import LLMBackend, LLMError, LLMRequest, Usage, make_backend
+from coach.local_coaching import analyze_moment, summarize
+from coach.local_model import LocalModel, sample_times
 from coach.pro_library import ProLibrary
 from coach.video.audio import find_audio_engagements
 from coach.video.frames import (
@@ -22,6 +25,7 @@ from coach.video.frames import (
     evenly_spaced,
     extract_frames,
     fmt_time,
+    last_sample_time,
     minimap_crop,
     resize_width,
 )
@@ -56,7 +60,9 @@ class Analyzer:
         library: ProLibrary | None = None,
     ):
         self.settings = settings or get_settings()
-        self.backend = backend or make_backend(self.settings)
+        self.backend = backend
+        if self.backend is None and self.settings.llm_backend != "local":
+            self.backend = make_backend(self.settings)
         self.library = library or ProLibrary(self.settings.pro_dir)
 
     # ------------------------------------------------------------------ Signale
@@ -82,10 +88,17 @@ class Analyzer:
 
     # ---------------------------------------------------------------- Überblick
     def _overview(self, info: VideoInfo, hints: dict, usage: Usage) -> dict:
+        if self.backend is None:
+            return {
+                "is_valorant": None, "map": hints.get("map", "unbekannt"),
+                "agent": hints.get("agent", "unbekannt"), "game_mode": "unbekannt",
+                "final_score": "unbekannt", "rounds": [],
+            }
         s = self.settings
         n = int(min(s.overview_max_frames, max(4, info.duration // s.overview_min_interval)))
         margin = min(2.0, info.duration * 0.05)
-        times = evenly_spaced(margin, max(margin, info.duration - margin), n)
+        end = min(info.duration - margin, last_sample_time(info))
+        times = evenly_spaced(min(margin, end), end, n)
         frames = extract_frames(info.path, times)
         sheets: list[tuple[bytes, str]] = []
         for i in range(0, len(frames), 16):
@@ -113,7 +126,11 @@ class Analyzer:
     # ------------------------------------------------------------ Momente/Frames
     def _moment_frames(self, info: VideoInfo, moment: Moment, frames_dir: Path, prefix: str) -> tuple[list[tuple[bytes, float]], bytes | None, list[dict]]:
         s = self.settings
-        times = evenly_spaced(moment.start, moment.end, s.frames_per_moment)
+        end = min(moment.end, last_sample_time(info))
+        if self.backend is None:
+            times = [min(t, end) for t in sample_times(moment.start, moment.end)]
+        else:
+            times = evenly_spaced(min(moment.start, end), end, s.frames_per_moment)
         full = extract_frames(info.path, times)
         jpegs: list[tuple[bytes, float]] = []
         files: list[dict] = []
@@ -124,17 +141,23 @@ class Analyzer:
             jpegs.append((jpeg, t))
             files.append({"file": name, "t": t})
         peak_i = min(range(len(times)), key=lambda i: abs(times[i] - moment.peak))
-        minimap = encode_jpeg(minimap_crop(full[peak_i], s.minimap_roi)) if info.aspect > 1.5 else None
+        minimap = None
+        if self.backend is not None and info.aspect > 1.5:
+            minimap = encode_jpeg(minimap_crop(full[peak_i], s.minimap_roi))
         return jpegs, minimap, files
 
     def _analyze_moment(
         self, info: VideoInfo, moment: Moment, frames_dir: Path, overview: dict | None,
-        hints: dict, tone: str | None, usage: Usage,
+        hints: dict, tone: str | None, usage: Usage, local_model: LocalModel | None,
     ) -> dict:
         s = self.settings
         md = moment.to_dict()
         jpegs, minimap, files = self._moment_frames(info, moment, frames_dir, f"m{moment.index:02d}")
         md["frames"] = files
+        if local_model is not None:
+            md.update(analyze_moment(local_model, [jpeg for jpeg, _ in jpegs]))
+            return md
+
         map_name = (overview or {}).get("map") or hints.get("map")
         agent = (overview or {}).get("agent") or hints.get("agent")
         refs = self.library.retrieve(map_name, agent, k=s.pro_refs_per_moment)
@@ -170,6 +193,8 @@ class Analyzer:
         self, overview: dict | None, moments: list[dict], hints: dict, tone: str | None,
         history: list[dict], usage: Usage,
     ) -> dict:
+        if self.backend is None:
+            return summarize(moments).model_dump()
         s = self.settings
         analyzed = [m for m in moments if m.get("analysis")]
         situations = [
@@ -220,6 +245,14 @@ class Analyzer:
         progress: ProgressFn = _noop,
     ) -> dict:
         hints = {k: v for k, v in (hints or {}).items() if v}
+        local_model = None
+        if self.backend is None:
+            try:
+                local_model = LocalModel.load(self.settings.local_model_path)
+            except FileNotFoundError as e:
+                raise AnalysisError("Kein lokales Modell vorhanden. Trainiere es mit python -m coach train manifest.json.") from e
+            except (OSError, ValueError) as e:
+                raise AnalysisError(f"Lokales Modell konnte nicht geladen werden: {e}") from e
         out_dir = Path(out_dir)
         frames_dir = out_dir / "frames"
         frames_dir.mkdir(parents=True, exist_ok=True)
@@ -238,10 +271,8 @@ class Analyzer:
         try:
             overview = self._overview(info, hints, usage)
         except LLMError as e:
-            if "Zugangsdaten" in str(e):
-                raise AnalysisError(str(e)) from e
             log.warning("Überblick fehlgeschlagen: %s", e)
-        if overview is not None and not overview.get("is_valorant", True):
+        if overview is not None and overview.get("is_valorant") is False:
             raise AnalysisError(
                 "Das Video sieht nicht nach Valorant-Gameplay aus. Bitte eine Aufnahme aus Valorant hochladen."
             )
@@ -254,12 +285,11 @@ class Analyzer:
 
         tick(0)
         if moments:
-            # Erster Moment allein → füllt den Prompt-Cache, danach parallel
-            results.append(self._analyze_moment(info, moments[0], frames_dir, overview, hints, tone, usage))
+            results.append(self._analyze_moment(info, moments[0], frames_dir, overview, hints, tone, usage, local_model))
             tick(1)
             with ThreadPoolExecutor(max_workers=max(1, self.settings.llm_concurrency)) as pool:
                 futures = [
-                    pool.submit(self._analyze_moment, info, m, frames_dir, overview, hints, tone, usage)
+                    pool.submit(self._analyze_moment, info, m, frames_dir, overview, hints, tone, usage, local_model)
                     for m in moments[1:]
                 ]
                 for n, fut in enumerate(as_completed(futures), start=2):
@@ -268,7 +298,7 @@ class Analyzer:
         results.sort(key=lambda m: m["index"])
 
         analyzed = [m for m in results if m.get("analysis")]
-        if not analyzed:
+        if self.backend is not None and not analyzed:
             first_error = next((m.get("error") for m in results if m.get("error")), None)
             raise AnalysisError(first_error or "Es konnte kein Moment analysiert werden.")
 
@@ -280,8 +310,8 @@ class Analyzer:
 
         result = {
             "version": __version__,
-            "backend": self.backend.name,
-            "model": self.settings.model if self.backend.name == "anthropic" else None,
+            "backend": self.backend.name if self.backend is not None else "local",
+            "model": self.settings.local_model_path.name if local_model is not None else None,
             "video": {
                 "duration": info.duration, "width": info.width, "height": info.height,
                 "fps": info.fps, "has_audio": info.has_audio,

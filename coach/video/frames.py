@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
+from math import floor
 from pathlib import Path
 
 import cv2
@@ -11,7 +12,13 @@ import numpy as np
 
 from coach.config import ROI
 from coach.video.hud import crop_roi
-from coach.video.probe import VideoError
+from coach.video.probe import VideoError, VideoInfo
+
+
+def last_sample_time(info: VideoInfo) -> float:
+    # Die Videodauer enthält das Anzeigeintervall des letzten Frames.
+    # Runde auf die Suchgenauigkeit ab, damit ffmpeg nicht dahinter springt.
+    return max(0.0, floor((info.duration - max(0.001, 1 / info.fps)) * 1000) / 1000)
 
 
 def fmt_time(seconds: float) -> str:

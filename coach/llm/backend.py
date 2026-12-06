@@ -1,4 +1,4 @@
-"""KI-Backends: Claude (echte Analyse) und Mock (Demo/Tests ohne API-Zugang)."""
+"""Demo-Backend und gemeinsame Strukturen für historische Reports."""
 
 from __future__ import annotations
 
@@ -6,8 +6,7 @@ import threading
 from dataclasses import dataclass, field
 from typing import Protocol, TypeVar
 
-import anthropic
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel
 
 from coach.config import Settings
 from coach.llm import schemas
@@ -74,85 +73,6 @@ class LLMBackend(Protocol):
     def run(self, req: LLMRequest) -> tuple[BaseModel, Usage]: ...
 
 
-class ClaudeBackend:
-    """Claude über das offizielle Anthropic-SDK mit Structured Outputs."""
-
-    name = "anthropic"
-
-    def __init__(self, settings: Settings, client: anthropic.Anthropic | None = None):
-        self.settings = settings
-        # Zugangsdaten: ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN oder `ant auth login`
-        self.client = client or anthropic.Anthropic(max_retries=4)
-
-    def run(self, req: LLMRequest) -> tuple[BaseModel, Usage]:
-        kwargs: dict = dict(
-            model=self.settings.model,
-            max_tokens=req.max_tokens,
-            system=req.system,
-            messages=[{"role": "user", "content": req.content}],
-            thinking={"type": "adaptive"},
-            output_config={
-                "effort": req.effort,
-                # Structured Outputs: die Antwort ist garantiert JSON nach diesem Schema
-                "format": {"type": "json_schema", "schema": anthropic.transform_schema(req.output_model)},
-            },
-        )
-        if self.settings.refusal_fallback:
-            # Lehnt das Modell ab, springt serverseitig ein passendes Fallback-Modell ein
-            kwargs["betas"] = ["server-side-fallback-2026-07-01"]
-            kwargs["fallbacks"] = "default"
-        try:
-            with self.client.beta.messages.stream(**kwargs) as stream:
-                message = stream.get_final_message()
-        except anthropic.AuthenticationError as e:
-            raise LLMError(
-                "Keine gültigen Claude-Zugangsdaten. Setze ANTHROPIC_API_KEY (oder `ant auth login`)."
-            ) from e
-        except anthropic.PermissionDeniedError as e:
-            raise LLMError(f"Zugriff verweigert: {e.message}") from e
-        except anthropic.NotFoundError as e:
-            raise LLMError(f"Modell '{self.settings.model}' nicht gefunden: {e.message}") from e
-        except anthropic.RateLimitError as e:
-            raise LLMError("Rate-Limit der Claude API erreicht – später erneut versuchen.") from e
-        except anthropic.BadRequestError as e:
-            raise LLMError(f"Ungültige Anfrage an Claude: {e.message}") from e
-        except anthropic.APIStatusError as e:
-            raise LLMError(f"Claude API Fehler ({e.status_code}): {e.message}") from e
-        except anthropic.APIConnectionError as e:
-            raise LLMError("Keine Verbindung zur Claude API.") from e
-
-        usage = Usage(
-            calls=1,
-            input_tokens=message.usage.input_tokens or 0,
-            output_tokens=message.usage.output_tokens or 0,
-            cache_creation_input_tokens=getattr(message.usage, "cache_creation_input_tokens", 0) or 0,
-            cache_read_input_tokens=getattr(message.usage, "cache_read_input_tokens", 0) or 0,
-        )
-        # Erst den Stop-Grund prüfen, dann parsen (bei Ablehnung/Abbruch ist der Text unvollständig)
-        if message.stop_reason == "refusal":
-            details = getattr(message, "stop_details", None)
-            category = getattr(details, "category", None) or "ohne Kategorie"
-            raise LLMError(f"Claude hat die Anfrage abgelehnt ({category}).")
-        if message.stop_reason == "max_tokens":
-            raise LLMError("Antwort wurde abgeschnitten (max_tokens erreicht).")
-
-        # Bei einem Fallback zählt nur der Text nach dem letzten Modellwechsel
-        parts: list[str] = []
-        for block in message.content:
-            if block.type == "fallback":
-                parts = []
-            elif block.type == "text":
-                parts.append(block.text)
-        text = "".join(parts).strip()
-        if not text:
-            raise LLMError("Claude hat keine strukturierte Antwort geliefert.")
-        try:
-            parsed = req.output_model.model_validate_json(text)
-        except ValidationError as e:
-            raise LLMError(f"Antwort passte nicht zum erwarteten Format: {e.errors()[:2]}") from e
-        return parsed, usage
-
-
 # ----------------------------------------------------------------------------
 # Mock-Backend: liefert plausible Platzhalter, damit UI und Pipeline ohne
 # API-Zugang getestet werden können. Es analysiert NICHTS wirklich.
@@ -187,7 +107,7 @@ class MockBackend:
             final_score="unbekannt",
             rounds=[],
             hud_notes="Demo-Modus: keine echte Bilderkennung.",
-            observations=["Demo-Modus aktiv – setze einen API-Key für echte Analysen."],
+            observations=["Demo-Modus aktiv. Für Coaching wird ein lokal trainiertes Modell benötigt."],
         )
 
     @staticmethod
@@ -225,11 +145,10 @@ class MockBackend:
     @staticmethod
     def _report(req: LLMRequest) -> schemas.CoachingReport:
         return schemas.CoachingReport(
-            headline="Demo-Report – verbinde Claude für eine echte Analyse",
+            headline="Demo-Report",
             summary=(
-                "Dies ist ein Platzhalter-Report aus dem Demo-Modus. Die Pipeline (Video-Signale, "
-                "Momente, Frames) lief echt, die Bewertung selbst ist aber nicht echt. Setze "
-                "ANTHROPIC_API_KEY und COACH_LLM_BACKEND=anthropic für eine echte Analyse."
+                "Dies ist ein Platzhalter-Report aus dem Demo-Modus. Die Videopipeline hat Signale gesucht und Frames extrahiert. "
+                "Für eine datenbasierte Bewertung trainiere das lokale Modell mit annotierten VOD-Szenen."
             ),
             overall_score=55,
             estimated_level="Demo",
@@ -287,6 +206,4 @@ class MockBackend:
 def make_backend(settings: Settings) -> LLMBackend:
     if settings.llm_backend == "mock":
         return MockBackend(settings)
-    if settings.llm_backend == "anthropic":
-        return ClaudeBackend(settings)
     raise ValueError(f"Unbekanntes KI-Backend: {settings.llm_backend}")

@@ -32,15 +32,12 @@ class Settings(BaseSettings):
     data_dir: Path = Path("data")
 
     # --- KI-Backend -----------------------------------------------------
-    # "anthropic" = echte Analyse mit Claude, "mock" = Platzhalter (Demo/Tests ohne API-Key)
-    llm_backend: str = "anthropic"
-    model: str = "claude-opus-5-5"
+    llm_backend: str = "local"
+    model_path: Path | None = None
     effort_overview: str = "low"
     effort_moment: str = "medium"
     effort_report: str = "high"
     llm_concurrency: int = 4
-    # Server-seitiger Fallback, falls das Modell eine Anfrage ablehnt
-    refusal_fallback: bool = True
 
     # Grobe Preise (USD pro 1M Tokens) nur für die Kostenschätzung im Report
     price_input_per_mtok: float = 4.0
@@ -81,6 +78,10 @@ class Settings(BaseSettings):
     @classmethod
     def _frames(cls, v: int) -> int:
         return max(2, min(v, 12))
+
+    @property
+    def local_model_path(self) -> Path:
+        return self.model_path or self.data_dir / "valorant-model.json"
 
     @property
     def jobs_dir(self) -> Path:

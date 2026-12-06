@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import re
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -23,12 +22,6 @@ FRAME_NAME = re.compile(r"^m\d{2}_f\d{1,2}\.jpg$")
 VIDEO_TYPES = {".mp4": "video/mp4", ".m4v": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime",
                ".mkv": "video/x-matroska", ".avi": "video/x-msvideo"}
 CHUNK = 1024 * 1024
-
-
-def _has_credentials() -> bool:
-    if os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN"):
-        return True
-    return (Path.home() / ".config" / "anthropic").is_dir()
 
 
 def create_app(settings: Settings | None = None, analyzer_factory=None) -> FastAPI:
@@ -78,6 +71,10 @@ def create_app(settings: Settings | None = None, analyzer_factory=None) -> FastA
             raise HTTPException(404, "Analyse nicht gefunden.")
         return job
 
+    def require_model() -> None:
+        if settings.llm_backend == "local" and not settings.local_model_path.is_file():
+            raise HTTPException(503, "Das lokale Modell fehlt. Trainiere es zuerst mit `python -m coach train manifest.json`.")
+
     # ------------------------------------------------------------------- UI
     @app.get("/", include_in_schema=False)
     def index() -> FileResponse:
@@ -88,8 +85,7 @@ def create_app(settings: Settings | None = None, analyzer_factory=None) -> FastA
         return {
             "version": __version__,
             "backend": settings.llm_backend,
-            "model": settings.model,
-            "credentials_found": _has_credentials(),
+            "has_model": settings.llm_backend == "local" and settings.local_model_path.is_file(),
             "max_moments": settings.max_moments,
             "max_upload_mb": settings.max_upload_mb,
             "maps": sorted(knowledge.maps().keys()),
@@ -108,6 +104,7 @@ def create_app(settings: Settings | None = None, analyzer_factory=None) -> FastA
         tone: str = Form("direkt"),
         notes: str = Form(""),
     ) -> dict:
+        require_model()
         hints = {"map": map.strip()[:40], "agent": agent.strip()[:40], "rank": rank.strip()[:40],
                  "notes": notes.strip()[:500]}
         job = store.create(
@@ -139,6 +136,7 @@ def create_app(settings: Settings | None = None, analyzer_factory=None) -> FastA
             raise HTTPException(409, "Analyse läuft bereits.")
         if store.video_path(job_id) is None:
             raise HTTPException(410, "Das Video ist nicht mehr vorhanden.")
+        require_model()
         runner.submit(job_id)
         return store.get(job_id)
 
@@ -206,6 +204,8 @@ def create_app(settings: Settings | None = None, analyzer_factory=None) -> FastA
         event: str = Form(""),
         max_moments: int = Form(12),
     ) -> dict:
+        if settings.llm_backend == "local":
+            raise HTTPException(400, "Für das lokale Training brauchst du annotierte Pro-Szenen in einem Manifest.")
         meta = {"player": player.strip()[:60], "team": team.strip()[:60], "map": map.strip()[:40],
                 "agent": agent.strip()[:40], "event": event.strip()[:80]}
         job = store.create(

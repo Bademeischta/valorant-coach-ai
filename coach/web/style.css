@@ -124,12 +124,6 @@ textarea { resize: vertical; min-height: 64px; }
 .segmented input { display: none; }
 .segmented input:checked + span { color: var(--text); }
 .segmented label:has(input:checked) { background: var(--card-2); color: var(--text); }
-.how { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 14px; }
-.how li { display: grid; grid-template-columns: 30px 1fr; gap: 10px; }
-.how .num {
-  width: 30px; height: 30px; border-radius: 8px; background: var(--red-soft); color: var(--red);
-  display: grid; place-items: center; font-weight: 800;
-}
 .notice { border-left: 3px solid var(--amber); background: var(--amber-soft); padding: 10px 14px; border-radius: 6px; font-size: .88rem; }
 .notice.error { border-color: var(--red); background: var(--red-soft); }
 
