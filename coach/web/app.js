@@ -105,9 +105,10 @@ function route() {
   stopPolling();
   const hash = location.hash || "#/new";
   const [, page, id] = hash.split("/");
-  document.querySelectorAll(".tabs a").forEach((a) =>
-    a.classList.toggle("active", (page === "pro") === (a.dataset.tab === "pro")));
-  document.querySelector(".layout").classList.toggle("no-sidebar", page === "pro");
+  const tab = page === "pro" || page === "calibration" ? page : "analysis";
+  document.querySelectorAll(".tabs a").forEach((a) => a.classList.toggle("active", a.dataset.tab === tab));
+  document.querySelector(".layout").classList.toggle("no-sidebar", tab !== "analysis");
+  if (page === "calibration") return showCalibration();
   if (page === "analysis" && id) return showAnalysis(id);
   if (page === "pro") return showPro();
   return showNew();
@@ -197,7 +198,10 @@ function showNew() {
     h("h2", {}, "Dein VOD-Review"),
     h("p", {}, "Lade ein ganzes Match, einen Clip oder die Videoaufnahme eines im Spiel abgespielten Replays hoch."),
     h("p", {}, "Der lokale Report markiert Schlüsselszenen und schätzt die Bildbewegung kurz vor Schusskandidaten aus der Tonspur."),
-    demo ? h("div", { class: "notice", style: "margin-top:16px" }, "Demo-Modus aktiv. Die Bewertungen sind Platzhalter.") : null);
+    demo ? h("div", { class: "notice", style: "margin-top:16px" }, "Demo-Modus aktiv. Die Bewertungen sind Platzhalter.") : null,
+    !demo && cfg.calibrated === false ? h("div", { class: "notice", style: "margin-top:16px" },
+      "Tipp: Einmal mit vier kurzen Range-Clips kalibrieren, dann bekommst du ein echtes Urteil statt nur Zahlen. ",
+      h("a", { href: "#/calibration" }, "Zur Kalibrierung →")) : null);
 
   $("#main").replaceChildren(h("div", { class: "upload-hero" }, form, how));
   refreshHistory();
@@ -297,18 +301,92 @@ const SHOT_MOVEMENT = { moving: ["in Bewegung", "bad"], still: ["im Stillstand",
 const SHOTS_STATUS = {
   no_audio: "Das Video enthält keine Tonspur – ohne Schussgeräusche keine Messung.",
   no_candidates: "In der Tonspur wurden keine Schussgeräusche gefunden.",
-  no_own_shots: "Kein eigener Schuss erkennbar. Wahrscheinlich passen Waffen- oder Munitionsbereich nicht zu deinem HUD – prüfe das mit `python -m coach hud-check video.mp4`.",
+  no_own_shots: "Kein eigener Schuss erkennbar. Wahrscheinlich gab es zu wenige eigene Schüsse für die automatische HUD-Erkennung, oder die eingestellten Kästen passen nicht – siehe „Verwendete HUD-Bereiche“ unten.",
   unmeasurable: "Bei keinem eigenen Schuss ließ sich die Bewegung davor sicher messen.",
 };
 const fmtPct = (v) => new Intl.NumberFormat("de-DE", { style: "percent", maximumFractionDigits: 0 }).format(v);
 
-function renderShots(metric, seek) {
+const DIRECTION = { lateral: "seitlich", forward: "vor/zurück", diagonal: "diagonal", vertical: "im Sprung" };
+const SHOT_TYPE = { tap: "Tap", burst: "Burst", spray: "Spray" };
+
+function trendChart(history, currentId) {
+  const ns = "http://www.w3.org/2000/svg";
+  const W = 640, H = 150, padL = 36, padR = 12, padT = 12, padB = 28;
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  svg.setAttribute("class", "trend");
+  const el = (tag, attrs, text) => {
+    const n = document.createElementNS(ns, tag);
+    for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+    if (text) n.textContent = text;
+    svg.append(n);
+    return n;
+  };
+  const x = (i) => padL + (history.length === 1 ? 0.5 : i / (history.length - 1)) * (W - padL - padR);
+  const y = (v) => padT + (1 - Math.min(1, v)) * (H - padT - padB);
+  for (const [v, label, cls] of [[0.2, "20 %", "bad"], [0.1, "10 %", "good"]]) {
+    el("line", { x1: padL, x2: W - padR, y1: y(v), y2: y(v), class: `ref ${cls}` });
+    el("text", { x: 4, y: y(v) + 4, class: "axis" }, label);
+  }
+  el("polyline", { points: history.map((h, i) => `${x(i)},${y(h.moving_ratio)}`).join(" "), class: "line" });
+  history.forEach((h, i) => {
+    const c = el("circle", { cx: x(i), cy: y(h.moving_ratio), r: h.id === currentId ? 6 : 4, class: h.id === currentId ? "dot current" : "dot" });
+    const t = document.createElementNS(ns, "title");
+    t.textContent = `${h.date}: ${fmtPct(h.moving_ratio)} in Bewegung (${h.measured} Schüsse)${h.calibrated ? "" : ", unkalibriert"}`;
+    c.append(t);
+    if (history.length <= 8 || i === 0 || i === history.length - 1 || h.id === currentId) {
+      el("text", { x: x(i), y: H - 8, class: "axis", "text-anchor": "middle" }, h.date.slice(0, 5));
+    }
+  });
+  return svg;
+}
+
+function renderShots(metric, seek, frameUrl, jobId) {
   if (!metric) return null;
   const hasRatio = Number.isFinite(metric.moving_ratio);
   let tone = "";
   if (hasRatio && metric.calibrated) tone = metric.moving_ratio >= 0.2 ? "bad" : metric.moving_ratio <= 0.1 ? "good" : "warn";
   const stat = (label, value) => h("div", { class: "stat" }, h("b", {}, value ?? 0), h("span", {}, label));
   const events = metric.events || [];
+  const dirs = metric.directions || {};
+  const groups = metric.shot_groups || {};
+  const hud = metric.hud || {};
+
+  // Verlauf über mehrere Matches (wird nachgeladen)
+  const trendBox = h("div", { class: "trend-box" });
+  api("/api/progress").then((history) => {
+    if (history.length >= 2) {
+      trendBox.append(h("h3", {}, "Dein Verlauf"), trendChart(history, jobId),
+        h("p", { class: "muted small" }, "Anteil der Schüsse in Bewegung pro analysiertem Match. Unter 10 % ist sauber, über 20 % eine Baustelle."));
+    }
+  }).catch(() => {});
+
+  // Galerie: jedes Bild = Moment kurz vor dem Schuss
+  const gallery = h("div", { class: "shot-gallery" });
+  let filter = "all";
+  const renderGallery = () => {
+    gallery.replaceChildren(...events.filter((e) => filter === "all" || e.movement === filter).map((e) => {
+      const [label, cls] = SHOT_MOVEMENT[e.movement] || SHOT_MOVEMENT.unclear;
+      const caption = [fmtTime(e.time), label, e.direction ? DIRECTION[e.direction] : null, SHOT_TYPE[e.shot_type],
+        e.flick ? "Flick" : null].filter(Boolean).join(" · ");
+      return h("button", { class: `shot-tile ${cls}`, type: "button", title: `${caption} – 1 s davor abspielen`, onclick: () => seek(Math.max(0, e.time - 1)) },
+        e.thumb ? h("img", { src: frameUrl(e.thumb), loading: "lazy", alt: caption }) : h("div", { class: "no-thumb" }, "kein Bild"),
+        h("span", {}, caption));
+    }));
+  };
+  renderGallery();
+  const filterBtn = (key, text, count) => {
+    const b = h("button", { class: `btn btn-ghost filter${key === filter ? " active" : ""}`, type: "button", onclick: () => {
+      filter = key; renderGallery();
+      b.parentElement.querySelectorAll(".filter").forEach((x) => x.classList.toggle("active", x === b));
+    } }, `${text} (${count})`);
+    return b;
+  };
+
+  const chips = [];
+  for (const [k, text] of Object.entries(DIRECTION)) if (dirs[k]) chips.push(h("span", { class: "chip bad" }, `${dirs[k]}× ${text}`));
+  for (const [k, text] of Object.entries(SHOT_TYPE)) if (groups[k]) chips.push(h("span", { class: "chip" }, `${groups[k]}× ${text}`));
+
   return h("section", { class: "card section shots-card" },
     h("h2", {}, "Schüsse in Bewegung"),
     h("div", { class: "shots-hero" },
@@ -316,25 +394,36 @@ function renderShots(metric, seek) {
         h("span", {}, "der gemessenen eigenen Schüsse fielen in Bewegung")),
       h("div", { class: "stat-grid" },
         stat("Eigene Schüsse", metric.own_shots), stat("Gemessen", metric.measured), stat("In Bewegung", metric.moving),
-        stat("Im Stillstand", metric.still), stat("Unklar", metric.unclear), stat("Nach Flick", metric.flicks))),
+        stat("Im Stillstand", metric.still),
+        stat("Erster Schuss in Bewegung", Number.isFinite(metric.first_moving_ratio) ? fmtPct(metric.first_moving_ratio) : "–"),
+        stat("Nach Flick", metric.flicks))),
+    chips.length ? h("div", { class: "row", style: "margin-top:12px" }, h("span", { class: "muted small" }, "Richtung / Schussart:"), chips) : null,
     SHOTS_STATUS[metric.status] ? h("div", { class: "notice", style: "margin-top:14px" }, SHOTS_STATUS[metric.status]) : null,
     metric.calibrated
       ? h("p", { class: "small", style: "margin-top:12px" }, h("span", { class: "chip good" }, "kalibriert"), " Schwellen stammen aus deinen Range-Clips.")
       : h("div", { class: "notice", style: "margin-top:14px" },
-        "Noch nicht kalibriert – die Zahlen sind nur grob. Nimm vier kurze Range-Clips auf (stehend, laufend, Counter-Strafe, Flick) und führe ",
-        h("code", {}, "python -m coach calibrate"), " aus. Anleitung im README."),
+        "Noch nicht kalibriert – die Zahlen sind nur grob und es gibt noch kein Urteil. ",
+        h("a", { href: "#/calibration" }, "Jetzt mit vier Range-Clips kalibrieren →")),
+    trendBox,
+    events.length
+      ? h("details", { class: "motion-events", open: events.length <= 40 },
+        h("summary", {}, `Alle eigenen Schüsse (${events.length})`),
+        h("div", { class: "row", style: "margin-bottom:10px" },
+          filterBtn("all", "Alle", events.length),
+          filterBtn("moving", "In Bewegung", events.filter((e) => e.movement === "moving").length),
+          filterBtn("still", "Im Stillstand", events.filter((e) => e.movement === "still").length),
+          filterBtn("unclear", "Unklar", events.filter((e) => e.movement === "unclear").length)),
+        gallery)
+      : null,
+    h("details", { class: "motion-events" },
+      h("summary", {}, hud.source === "auto" ? "HUD automatisch erkannt – ansehen" : "Verwendete HUD-Bereiche ansehen"),
+      h("p", { class: "muted small" }, hud.source === "auto"
+        ? `Aus ${hud.events} Schussgeräuschen gefunden: Rot zeigt, was bei deinen Schüssen zuckt (Waffe, Munition). Grün ist der Bereich für die Bewegungsmessung.`
+        : "Automatische Erkennung nicht möglich (zu wenige eigene Schüsse) – es gelten die eingestellten Kästen (COACH_WEAPON_ROI / COACH_AMMO_ROI)."),
+      hud.preview ? h("img", { class: "hud-preview", src: frameUrl(hud.preview), loading: "lazy", alt: "Erkannte HUD-Bereiche" }) : null),
     h("p", { class: "muted small", style: "margin-top:12px" },
       "Eigene Schüsse werden am Rückstoß und an der Munitionsanzeige erkannt, Gegner- und Utility-Geräusche fallen raus. ",
-      "Gemessen wird die Körperbewegung in den 0,2 s vor dem Schuss – Mausbewegung (Flicks, Tracking) zählt nicht als Fehler."),
-    events.length
-      ? h("details", { class: "motion-events" },
-        h("summary", {}, `Alle eigenen Schüsse (${events.length})`),
-        h("div", { class: "row" }, events.map((e) => {
-          const [label, cls] = SHOT_MOVEMENT[e.movement] || SHOT_MOVEMENT.unclear;
-          return h("button", { class: `btn btn-ghost shot-btn ${cls}`, type: "button", title: "1 s vor dem Schuss abspielen",
-            onclick: () => seek(Math.max(0, e.time - 1)) }, `${fmtTime(e.time)} · ${label}${e.flick ? " · Flick" : ""}`);
-        })))
-      : null);
+      "Gemessen wird die Körperbewegung in den 0,2 s vor dem Schuss – Mausbewegung (Flicks, Tracking) zählt nicht als Fehler."));
 }
 
 function renderReport(job, res) {
@@ -457,7 +546,7 @@ function renderReport(job, res) {
     + ` · ${res.model || res.backend} · Dauer ${Math.round(res.elapsed_s || 0)} s`);
 
   const findings = good && bad ? h("section", { class: "grid-2 section" }, good, bad) : good || bad;
-  const shotCard = renderShots(shots, seek);
+  const shotCard = renderShots(shots, seek, frameUrl, job.id);
   $("#main").replaceChildren(...[hero, shotCard, cats, findings, focus, videoCard,
     shotCard ? null : renderShotMotion(res.metrics?.shot_motion, seek),
     h("section", { class: "section" }, h("h2", {}, "Schlüsselmomente"),
@@ -637,16 +726,107 @@ async function loadRefs(box) {
   return refs.length;
 }
 
+/* ---------------------------------------------------------------- Kalibrierung */
+const CAL_LABELS = {
+  still: ["Stehend", "Stillstehen und schießen"],
+  moving: ["Im Laufen", "Dauerhaft seitlich laufen (A/D) und dabei schießen"],
+  counter_strafe: ["Counter-Strafe", "Laufen, Gegentaste antippen, im Stillstand schießen, weiterlaufen"],
+  flick: ["Flick", "Stillstehen, Maus schnell zu einem Ziel reißen, schießen"],
+};
+const pctOrDash = (v) => (Number.isFinite(v) ? fmtPct(v) : "–");
+
+function calibrationResult(result) {
+  const rep = result.report, thr = result.thresholds;
+  const rows = Object.entries(rep.per_label).map(([label, r]) => h("tr", {},
+    h("td", {}, (CAL_LABELS[label] || [label])[0]), h("td", {}, r.shots), h("td", {}, pctOrDash(r.own_detected)),
+    h("td", {}, r.moving), h("td", {}, r.still), h("td", {}, r.unclear),
+    h("td", { class: r.correct >= 0.9 ? "good-text" : r.correct >= 0.75 ? "warn-text" : "bad-text" }, pctOrDash(r.correct))));
+  return h("div", {},
+    h("div", { class: "stat-grid cal-stats" },
+      h("div", { class: "stat" }, h("b", {}, pctOrDash(rep.own_shot.accuracy)), h("span", {}, "Eigene Schüsse erkannt")),
+      h("div", { class: "stat" }, h("b", {}, pctOrDash(rep.translation.accuracy)), h("span", {}, "Laufen vs. Stehen getrennt")),
+      h("div", { class: "stat" }, h("b", {}, rep.viewmodel.used ? "ja" : "nein"), h("span", {}, "Waffen-Wippen genutzt"))),
+    h("table", { class: "cal-table" },
+      h("thead", {}, h("tr", {}, ["Clip-Art", "Schüsse", "eigen erkannt", "bewegt", "still", "unklar", "richtig"].map((t) => h("th", {}, t)))),
+      h("tbody", {}, rows)),
+    h("p", { class: "muted small" },
+      `Schwellen: still ≤ ${thr.still_translation_dps.toFixed(1)} °/s, bewegt ≥ ${thr.moving_translation_dps.toFixed(1)} °/s, `,
+      `Flick ab ${Math.round(thr.flick_dps)} °/s, eigener Schuss ab Sprung-Faktor ${thr.own_shot_score.toFixed(2)}.`),
+    (rep.warnings || []).map((w) => h("div", { class: "notice", style: "margin-top:8px" }, w)));
+}
+
+async function showCalibration() {
+  let current = { calibrated: false, result: null };
+  try { current = await api("/api/calibration"); } catch (_) {}
+  const status = h("div", { class: "card" }, h("h2", {}, "Deine Kalibrierung"),
+    current.calibrated && current.result
+      ? h("div", {},
+        h("p", { class: "small" }, h("span", { class: "chip good" }, "aktiv"), ` erstellt am ${new Date(current.result.created_at).toLocaleString("de-DE")} aus ${current.result.clips.length} Clips.`),
+        calibrationResult(current.result),
+        h("button", { class: "btn btn-ghost btn-danger", style: "margin-top:12px", onclick: async () => {
+          if (!confirm("Kalibrierung zurücksetzen? Danach gelten wieder die Standardschwellen.")) return;
+          await api("/api/calibration", { method: "DELETE" }); state.config.calibrated = false; updatePill(); showCalibration();
+        } }, "Zurücksetzen"))
+      : h("p", {}, "Noch nicht kalibriert. Ohne Kalibrierung zeigt der Coach nur Zahlen, aber kein Urteil – er weiß noch nicht, wie sich Laufen und Stehen in deinen Aufnahmen unterscheiden."));
+
+  const inputs = {};
+  const slots = Object.entries(CAL_LABELS).map(([key, [title, text]]) => {
+    const input = h("input", { type: "file", multiple: true, accept: (state.config?.extensions || []).join(",") + ",video/*", name: key });
+    const names = h("div", { class: "file-name small" });
+    input.addEventListener("change", () => { names.textContent = [...input.files].map((f) => f.name).join(", "); });
+    inputs[key] = input;
+    const required = key === "still" || key === "moving";
+    return h("label", { class: "cal-slot" }, h("b", {}, title, required ? " *" : " (empfohlen)"), h("span", { class: "muted small" }, text), input, names);
+  });
+  const progress = h("div", { class: "progress", style: "display:none; margin-top:14px" }, h("div", { style: "width:0%" }));
+  const statusText = h("div", { class: "muted small", style: "margin-top:8px" });
+  const button = h("button", { class: "btn btn-primary", type: "submit" }, "Kalibrieren");
+  const form = h("form", { class: "card" },
+    h("h2", {}, "Range-Clips hochladen"),
+    h("p", { class: "small" }, "Nimm in der Range mit deinen normalen Aufnahme-Einstellungen je einen Clip von 30–60 Sekunden auf. Schau dabei auf eine Szene mit Struktur (keine leere Wand) und gib mindestens 10 einzelne Schüsse ab."),
+    h("div", { class: "cal-slots" }, slots),
+    h("div", { class: "row", style: "margin-top:14px" }, button, h("span", { class: "muted small" }, "* Pflicht. Die Clips werden nach der Auswertung gelöscht.")),
+    progress, statusText);
+
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!inputs.still.files.length || !inputs.moving.files.length) { statusText.textContent = "Bitte mindestens „Stehend“ und „Im Laufen“ auswählen."; return; }
+    const fd = new FormData();
+    for (const [key, input] of Object.entries(inputs)) for (const f of input.files) fd.append(key, f);
+    button.disabled = true; progress.style.display = "";
+    try {
+      const job = await upload("/api/calibration", fd, (f) => { progress.firstChild.style.width = `${(f * 50).toFixed(0)}%`; statusText.textContent = `Lade hoch … ${(f * 100).toFixed(0)} %`; });
+      const poll = async () => {
+        const data = await api(`/api/calibration/jobs/${job.id}`);
+        const j = data.job;
+        progress.firstChild.style.width = `${(50 + 50 * (j.progress || 0)).toFixed(0)}%`;
+        statusText.textContent = j.stage || "";
+        if (j.status === "done") { state.config.calibrated = true; updatePill(); showCalibration(); return; }
+        if (j.status === "error") { statusText.textContent = j.error; button.disabled = false; return; }
+        state.poll = setTimeout(poll, 1000);
+      };
+      poll();
+    } catch (err) { statusText.textContent = err.message; button.disabled = false; }
+  });
+  $("#main").replaceChildren(h("div", { class: "grid-2" }, status, form));
+}
+
 /* ---------------------------------------------------------------- Start */
 (async function init() {
   try {
     state.config = await api("/api/config");
-    const pill = $("#backend-pill");
     if (state.config.backend === "local") $("#pro-tab").textContent = "Referenzmodell";
-    if (state.config.backend === "mock") { pill.textContent = "Demo-Modus (ohne KI)"; pill.className = "pill warn"; }
-    else { pill.textContent = "Lokale Analyse"; pill.className = "pill ok"; }
+    updatePill();
   } catch (err) {
     $("#backend-pill").textContent = "Server nicht erreichbar";
   }
   route();
 })();
+
+function updatePill() {
+  const pill = $("#backend-pill");
+  if (!state.config) return;
+  if (state.config.backend === "mock") { pill.textContent = "Demo-Modus (ohne KI)"; pill.className = "pill warn"; }
+  else if (state.config.calibrated) { pill.textContent = "Lokale Analyse · kalibriert"; pill.className = "pill ok"; }
+  else { pill.textContent = "Lokale Analyse · nicht kalibriert"; pill.className = "pill warn"; }
+}

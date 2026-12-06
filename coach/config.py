@@ -70,6 +70,8 @@ class Settings(BaseSettings):
     hfov_deg: float = 103.0
     # Obergrenze für akustische Schusskandidaten pro Video (die stärksten werden behalten)
     max_shot_candidates: int = 3000
+    # Waffen-/Munitionsbereich pro Video automatisch suchen (Fallback: die Kästen oben)
+    auto_hud: bool = True
 
     # --- Upload ---------------------------------------------------------
     max_upload_mb: int = 8192

@@ -1,0 +1,198 @@
+"""Tests für HUD-Erkennung, Bewegungsrichtung, Schussarten, Verlauf und Kalibrierung per API."""
+
+import json
+import time
+
+import pytest
+from fastapi.testclient import TestClient
+
+from coach.api import create_app
+from coach.config import Settings
+from coach.local_coaching import progress_note, summarize
+from coach.video.audio import analyze_audio
+from coach.video.metrics import group_shots, shot_metrics
+from coach.video.probe import probe_video
+from coach.video.shots import Thresholds, analyze_shots
+from tests import synth_pov as sp
+
+
+def _settings(tmp_path, **kw):
+    return Settings(data_dir=tmp_path / "data", llm_concurrency=2, _env_file=None, **kw)
+
+
+def _event(video, shot):
+    s = Settings(_env_file=None)
+    return analyze_shots(probe_video(video), [shot], weapon_roi=s.weapon_roi, ammo_roi=s.ammo_roi,
+                         minimap_roi=s.minimap_roi, killfeed_roi=s.killfeed_roi)[0]
+
+
+# ------------------------------------------------------------------ Richtung
+@pytest.mark.parametrize("name,motion,shot,expected", [
+    ("seitlich", sp.strafe(), 1.3, "lateral"),
+    ("vorwärts", lambda t: sp.CameraState(0, 0, 5.4 * (t - 1.3) - 2.0, True), 1.3, "forward"),
+    ("diagonal", lambda t: sp.CameraState(0, 3.8 * t, 3.8 * (t - 1.3) - 2.0, True), 1.3, "diagonal"),
+    ("Sprung", sp.jump(1.1), 1.2, "vertical"),
+    ("Laufen + Maus", lambda t: sp.CameraState(60 * (t - 1), 5.4 * t, 0, True), 1.3, "lateral"),
+])
+def test_movement_direction(tmp_path, name, motion, shot, expected):
+    video = sp.render(sp.Scenario(2.0, motion, own_shots=[shot]), tmp_path / "v.mp4")
+    event = _event(video, shot)
+    assert event["movement"] == "moving", name
+    assert event["direction"] == expected, (name, event)
+
+
+def test_no_direction_when_standing(tmp_path):
+    video = sp.render(sp.Scenario(2.0, sp.still(), own_shots=[1.3]), tmp_path / "v.mp4")
+    event = _event(video, 1.3)
+    assert event["movement"] == "still" and event["direction"] is None
+
+
+# ------------------------------------------------------------- HUD-Erkennung
+@pytest.fixture(scope="module")
+def lefty_video(tmp_path_factory):
+    own = [1.0, 1.6, 2.4, 3.0, 3.7, 4.5, 5.2, 6.0, 6.6, 7.3]
+    motion = sp.sequence((0, sp.still()), (2.2, sp.strafe()), (4.2, sp.flick_before([4.5, 5.2])), (5.4, sp.still()))
+    scenario = sp.Scenario(8.0, motion, own_shots=own, enemy_shots=[2.0, 4.0, 5.6, 7.0],
+                           gun_side="left", ammo_box=(60, 326))
+    return sp.render(scenario, tmp_path_factory.mktemp("lefty") / "lefty.mp4"), own
+
+
+def test_auto_hud_finds_left_handed_weapon(lefty_video, tmp_path):
+    video, own = lefty_video
+    info = probe_video(video)
+    candidates = analyze_audio(video).shot_candidates(100)
+
+    fixed = shot_metrics(info, candidates, _settings(tmp_path, auto_hud=False))
+    assert fixed["own_shots"] == 0 and fixed["status"] == "no_own_shots"
+    assert fixed["hud"]["source"] == "config"
+
+    preview = tmp_path / "hud.jpg"
+    auto = shot_metrics(info, candidates, _settings(tmp_path), thumbnail_dir=tmp_path / "thumbs", hud_preview=preview)
+    assert auto["hud"]["source"] == "auto"
+    x0, _, x1, _ = auto["hud"]["weapon_roi"]
+    assert x1 < 0.5  # Waffe links erkannt
+    assert auto["own_shots"] >= len(own) - 1
+    # Kein Gegnerschuss wird als eigener gezählt (eigene + andere = alle Geräusche)
+    own_times = {round(e["time"], 1) for e in auto["events"]}
+    assert not own_times & {2.0, 4.0, 5.6, 7.0}
+    assert auto["own_shots"] + auto["other_sounds"] == auto["candidates"]
+    assert auto["hud"]["preview"] == "hud.jpg" and preview.stat().st_size > 0
+    thumbs = [e["thumb"] for e in auto["events"] if e.get("thumb")]
+    assert thumbs and all((tmp_path / "thumbs" / t).is_file() for t in thumbs)
+
+
+# ------------------------------------------------------------- Schussarten
+def test_group_shots_inherits_salvo_and_types():
+    def ev(t, own):
+        return {"time": t, "own": own, "movement": "still", "flick": False}
+
+    events = [ev(1.0, True), ev(1.1, False), ev(1.2, True), ev(1.32, None), ev(3.0, True),
+              ev(5.0, True), ev(5.1, True), ev(5.2, True), ev(5.3, True), ev(5.4, True), ev(7.0, False)]
+    own = group_shots(events)
+    assert [e["time"] for e in own] == [1.0, 1.1, 1.2, 1.32, 3.0, 5.0, 5.1, 5.2, 5.3, 5.4]
+    assert own[1]["own_source"] == "salve" and own[3]["own_source"] == "salve"
+    assert [e["shot_type"] for e in own] == ["burst"] * 4 + ["tap"] + ["spray"] * 5
+    assert [e["first"] for e in own] == [True, False, False, False, True, True, False, False, False, False]
+
+
+@pytest.mark.parametrize("thresholds", [Thresholds(), Thresholds(moving_bob=0.15, still_bob=0.05)])
+def test_spray_while_standing_counts_all_bullets(tmp_path, thresholds):
+    spray = [round(1.0 + 0.1 * k, 2) for k in range(7)]
+    video = sp.render(sp.Scenario(2.4, sp.still(), own_shots=spray, start_ammo=30), tmp_path / "spray.mp4")
+    m = shot_metrics(probe_video(video), analyze_audio(video).shot_candidates(100), _settings(tmp_path), thresholds)
+    assert m["own_shots"] == len(spray)
+    assert m["shot_groups"] == {"tap": 0, "burst": 0, "spray": 1}
+    # Rückstoß der vorigen Kugel lässt die Waffe wackeln – das darf nicht als Laufen zählen
+    assert m["moving"] == 0 and m["first_measured"] == 1
+
+
+def test_spray_while_strafing_counts_as_moving(tmp_path):
+    spray = [round(1.0 + 0.1 * k, 2) for k in range(5)]
+    video = sp.render(sp.Scenario(2.0, sp.strafe(), own_shots=spray, start_ammo=30), tmp_path / "spray.mp4")
+    m = shot_metrics(probe_video(video), analyze_audio(video).shot_candidates(100), _settings(tmp_path),
+                     Thresholds(moving_bob=0.15, still_bob=0.05))
+    assert m["own_shots"] == len(spray) and m["sprays_started_moving"] == 1
+    assert m["moving"] >= len(spray) - 1
+
+
+# ------------------------------------------------------------------ Coaching
+def _metrics(**kw):
+    base = {"status": "ok", "calibrated": True, "candidates": 20, "own_shots": 12, "other_sounds": 8, "unverified": 0,
+            "measured": 12, "moving": 6, "still": 6, "unclear": 0, "moving_ratio": 0.5, "flicks": 0,
+            "first_measured": 8, "first_moving": 4, "first_moving_ratio": 0.5,
+            "directions": {"lateral": 1, "forward": 3, "vertical": 2, "diagonal": 0, "unknown": 0},
+            "shot_groups": {"tap": 6, "burst": 1, "spray": 1}, "sprays_started_moving": 2, "events": []}
+    return {**base, **kw}
+
+
+def test_coaching_mentions_direction_jumps_and_sprays():
+    report = summarize(_metrics(), [])
+    titles = [w.title for w in report.weaknesses]
+    assert titles == ["Schüsse in Bewegung", "Schüsse im Sprung"]
+    assert "S antippen" in report.weaknesses[0].fix  # vor allem vorwärts
+    assert "Salven" in report.summary and "im Sprung" in report.summary
+    assert "Erster Schuss" not in report.summary and "ersten Schuss" in report.summary
+
+
+def test_progress_note_compares_with_last_analysis():
+    history = [{"date": "01.12.2026", "moving_ratio": 0.45, "measured": 20, "calibrated": True},
+               {"date": "03.12.2026", "moving_ratio": 0.38, "measured": 15, "calibrated": True}]
+    note = progress_note(_metrics(moving_ratio=0.22), history)
+    assert "03.12.2026" in note and "16 Prozentpunkte besser" in note and "45 % → 38 % → 22 %" in note
+    assert progress_note(_metrics(moving_ratio=0.5), history).count("schlechter") == 1
+    assert progress_note(_metrics(), []) == ""
+    assert summarize(_metrics(moving_ratio=0.22), [], history).progress_note == note
+
+
+# ----------------------------------------------------- API: Verlauf + Kalibrierung
+def _wait(client, url, timeout=120):
+    end = time.time() + timeout
+    while time.time() < end:
+        data = client.get(url).json()
+        job = data.get("job", data)
+        if job["status"] in ("done", "error"):
+            return data
+        time.sleep(0.2)
+    raise AssertionError("Job wurde nicht fertig")
+
+
+def test_calibration_and_progress_via_api(tmp_path, pov_video):
+    settings = _settings(tmp_path)
+    shots = [1.0, 1.6, 2.2, 2.8, 3.4, 4.0]
+    clips = {
+        "still": sp.render(sp.Scenario(4.6, sp.still(), own_shots=shots), tmp_path / "still.mp4"),
+        "moving": sp.render(sp.Scenario(4.6, sp.strafe(), own_shots=shots), tmp_path / "moving.mp4"),
+    }
+    with TestClient(create_app(settings)) as client:
+        assert client.get("/api/calibration").json() == {"calibrated": False, "result": None}
+        assert client.post("/api/calibration", files=[("still", ("s.mp4", b"x", "video/mp4"))]).status_code == 400
+
+        files = [(label, (path.name, path.read_bytes(), "video/mp4")) for label, path in clips.items()]
+        job = client.post("/api/calibration", files=files).json()
+        data = _wait(client, f"/api/calibration/jobs/{job['id']}")
+        assert data["job"]["status"] == "done", data["job"].get("error")
+        assert data["result"]["report"]["per_label"]["moving"]["correct"] == 1.0
+        assert not list(settings.jobs_dir.glob(f"{job['id']}/*.mp4"))  # Clips gelöscht
+        cal = client.get("/api/calibration").json()
+        assert cal["calibrated"] and cal["result"]["thresholds"]["moving_translation_dps"] > 0
+        assert client.get("/api/config").json()["calibrated"] is True
+
+        # Zwei Analysen → Verlauf, Vorschaubilder und HUD-Bild abrufbar
+        ids = []
+        for _ in range(2):
+            with pov_video.open("rb") as f:
+                ids.append(client.post("/api/analyses", files={"file": ("pov.mp4", f, "video/mp4")}).json()["id"])
+            result = _wait(client, f"/api/analyses/{ids[-1]}")["result"]
+        shots_metric = result["metrics"]["shots"]
+        assert shots_metric["calibrated"] is True
+        thumb = next(e["thumb"] for e in shots_metric["events"] if e.get("thumb"))
+        assert client.get(f"/api/analyses/{ids[-1]}/frames/{thumb}").status_code == 200
+        assert client.get(f"/api/analyses/{ids[-1]}/frames/hud.jpg").status_code == 200
+        history = client.get("/api/progress").json()
+        assert [h["id"] for h in history] == ids
+        assert all(h["moving_ratio"] is not None for h in history)
+        assert "Letzte Analyse" in result["report"]["progress_note"]
+
+        assert client.delete("/api/calibration").status_code == 204
+        assert client.get("/api/calibration").json()["calibrated"] is False
+        assert json.loads((settings.jobs_dir / job["id"] / "result.json").read_text())["version"] == 1

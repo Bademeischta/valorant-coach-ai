@@ -13,6 +13,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from coach.calibration import CalibrationError, calibrate, save_calibration
 from coach.pipeline import AnalysisError, Analyzer
 from coach.video.probe import VideoError
 
@@ -154,6 +155,29 @@ class JobStore:
         return out
 
 
+    def shot_history(self, exclude: str | None = None, limit: int = 20) -> list[dict]:
+        """Verlauf "Schüsse in Bewegung" über abgeschlossene Analysen, älteste zuerst."""
+        out = []
+        for job in self.list("analysis"):  # neueste zuerst
+            summary = job.get("summary") or {}
+            if job["id"] == exclude or job.get("status") != "done" or summary.get("moving_ratio") is None:
+                continue
+            out.append({
+                "id": job["id"],
+                "created_at": job["created_at"],
+                "date": time.strftime("%d.%m.%Y", time.localtime(job["created_at"])),
+                "filename": job.get("filename"),
+                "map": summary.get("map"),
+                "agent": summary.get("agent"),
+                "moving_ratio": summary["moving_ratio"],
+                "measured": summary.get("measured", 0),
+                "calibrated": bool(summary.get("calibrated")),
+            })
+            if len(out) >= limit:
+                break
+        return out[::-1]
+
+
 class JobRunner:
     """Arbeitet Jobs nacheinander im Hintergrund ab (eine Analyse gleichzeitig)."""
 
@@ -185,9 +209,14 @@ class JobRunner:
         video = self.store.video_path(job_id)
         self.store.update(job_id, status="processing", stage="Starte …", started_at=time.time())
         try:
+            analyzer: Analyzer = self.analyzer_factory()
+            if job["kind"] == "calibration":
+                summary = self._calibrate(job_id, job, analyzer)
+                self.store.update(job_id, status="done", progress=1.0, stage="Fertig", summary=summary,
+                                  finished_at=time.time())
+                return
             if video is None:
                 raise AnalysisError("Videodatei fehlt.")
-            analyzer: Analyzer = self.analyzer_factory()
             if job["kind"] == "analysis":
                 result = analyzer.analyze(
                     video,
@@ -196,8 +225,10 @@ class JobRunner:
                     tone=job.get("tone"),
                     history=self.store.history(exclude=job_id),
                     progress=self._progress(job_id),
+                    shot_history=self.store.shot_history(exclude=job_id),
                 )
                 rep = result["report"]
+                shots = (result.get("metrics") or {}).get("shots") or {}
                 summary = {
                     "headline": rep.get("headline"),
                     "overall_score": rep.get("overall_score"),
@@ -206,6 +237,10 @@ class JobRunner:
                     "agent": (result.get("overview") or {}).get("agent") or result["hints"].get("agent"),
                     "moments": len(result["moments"]),
                     "cost_usd": result["usage"].get("estimated_cost_usd"),
+                    "moving_ratio": shots.get("moving_ratio"),
+                    "measured": shots.get("measured"),
+                    "own_shots": shots.get("own_shots"),
+                    "calibrated": shots.get("calibrated"),
                 }
             elif job["kind"] == "pro_ingest":
                 result = analyzer.ingest_pro(
@@ -218,8 +253,27 @@ class JobRunner:
             else:
                 raise AnalysisError(f"Unbekannter Job-Typ: {job['kind']}")
             self.store.update(job_id, status="done", progress=1.0, stage="Fertig", summary=summary, finished_at=time.time())
-        except (AnalysisError, VideoError) as e:
+        except (AnalysisError, VideoError, CalibrationError) as e:
             self.store.update(job_id, status="error", stage="Fehler", error=str(e))
         except Exception as e:  # noqa: BLE001 – Fehler sollen im UI landen, nicht den Worker killen
             log.error("Job %s fehlgeschlagen:\n%s", job_id, traceback.format_exc())
             self.store.update(job_id, status="error", stage="Fehler", error=f"Unerwarteter Fehler: {e}")
+
+    def _calibrate(self, job_id: str, job: dict, analyzer: Analyzer) -> dict:
+        directory = self.store.dir(job_id)
+        clips = {label: [directory / name for name in names] for label, names in (job.get("clips") or {}).items()}
+        try:
+            result = calibrate(clips, analyzer.settings, progress=self._progress(job_id))
+            save_calibration(result, analyzer.settings.calibration_path)
+            (directory / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+        finally:
+            # Die Range-Clips werden nach der Auswertung nicht mehr gebraucht
+            for paths in clips.values():
+                for path in paths:
+                    path.unlink(missing_ok=True)
+        report = result["report"]
+        return {
+            "translation_accuracy": report["translation"]["accuracy"],
+            "own_accuracy": report["own_shot"]["accuracy"],
+            "warnings": len(report["warnings"]),
+        }

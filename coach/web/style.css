@@ -259,3 +259,35 @@ textarea { resize: vertical; min-height: 64px; }
 .timeline .tick:hover { width: 4px; margin-left: -1px; }
 code { background: var(--bg-2); border: 1px solid var(--line); border-radius: 4px; padding: 1px 5px; font-size: .85em; }
 @media (max-width: 1000px) { .shots-hero { grid-template-columns: 1fr; } }
+
+/* ---------- Galerie, Verlauf, Kalibrierung ---------- */
+.shot-gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }
+.shot-tile { background: var(--bg-2); border: 2px solid var(--line); border-radius: 8px; padding: 0; overflow: hidden;
+  cursor: pointer; color: var(--text); font: inherit; text-align: left; }
+.shot-tile img, .shot-tile .no-thumb { width: 100%; aspect-ratio: 16 / 9; object-fit: cover; display: block; }
+.shot-tile .no-thumb { display: grid; place-items: center; color: var(--muted); font-size: .75rem; }
+.shot-tile span { display: block; padding: 6px 8px; font-size: .75rem; }
+.shot-tile.bad { border-color: rgba(255, 77, 94, .7); }
+.shot-tile.good { border-color: rgba(47, 211, 181, .55); }
+.shot-tile:hover { filter: brightness(1.15); }
+.btn.filter.active { border-color: var(--red); color: var(--text); }
+.hud-preview { width: 100%; border-radius: 8px; border: 1px solid var(--line); margin-top: 8px; }
+.trend-box h3 { margin-top: 18px; }
+.trend { width: 100%; height: auto; max-height: 180px; }
+.trend .line { fill: none; stroke: var(--amber); stroke-width: 2.5; }
+.trend .dot { fill: var(--amber); }
+.trend .dot.current { fill: var(--red); stroke: #fff; stroke-width: 2; }
+.trend .ref { stroke-dasharray: 4 4; stroke-width: 1; }
+.trend .ref.bad { stroke: rgba(255, 77, 94, .6); }
+.trend .ref.good { stroke: rgba(47, 211, 181, .6); }
+.trend .axis { fill: var(--muted); font-size: 11px; }
+.cal-slots { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.cal-slot { display: flex; flex-direction: column; gap: 6px; background: var(--bg-2); border: 1px dashed var(--line);
+  border-radius: 8px; padding: 12px; cursor: pointer; }
+.cal-slot:hover { border-color: var(--red); }
+.cal-stats { margin: 12px 0; }
+.cal-table { width: 100%; border-collapse: collapse; font-size: .85rem; margin: 10px 0; }
+.cal-table th, .cal-table td { border-bottom: 1px solid var(--line); padding: 6px 8px; text-align: left; }
+.cal-table th { color: var(--muted); font-weight: 600; }
+.good-text { color: var(--teal); } .warn-text { color: var(--amber); } .bad-text { color: var(--red); }
+@media (max-width: 1000px) { .cal-slots { grid-template-columns: 1fr; } }

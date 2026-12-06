@@ -28,6 +28,7 @@ class CameraState:
     x: float = 0.0
     z: float = 0.0
     moving: bool = False
+    y: float = 0.0  # Höhe (negativ = nach oben, wie Bildkoordinaten)
 
 
 @dataclass
@@ -37,6 +38,8 @@ class Scenario:
     own_shots: list[float] = field(default_factory=list)
     enemy_shots: list[float] = field(default_factory=list)
     start_ammo: int = 25
+    gun_side: str = "right"                  # "left" = Linkshänder-Waffenmodell
+    ammo_box: tuple[int, int] = (372, 326)   # linke obere Ecke der Munitionsanzeige
 
 
 def _texture(seed: int, size: int = 2048) -> np.ndarray:
@@ -64,7 +67,7 @@ def _render_scene(cam: CameraState) -> np.ndarray:
         scale = _FOCAL / plane_z  # ~1 Texel pro Bildpunkt in Blickrichtung
         t = (plane_z - cam.z) / np.maximum(wz, 1e-3)
         map_x = ((cam.x + t * wx) * scale + 1024).astype(np.float32)
-        map_y = ((t * _DY) * scale + 1024).astype(np.float32)
+        map_y = ((cam.y + t * _DY) * scale + 1024).astype(np.float32)
         rendered = cv2.remap(tex, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_WRAP)
         out[mask] = rendered[mask]
     return out
@@ -76,15 +79,23 @@ def _draw_overlay(frame: np.ndarray, t: float, cam: CameraState, scenario: Scena
     bob_y = 7 * abs(np.sin(2 * np.pi * 1.6 * t)) if cam.moving else 0.0
     recoil = max((22 * np.exp(-(t - s) / 0.05) for s in scenario.own_shots if 0 <= t - s < 0.15), default=0.0)
     ox, oy = int(round(bob_x)), int(round(bob_y - recoil))
-    gun = np.array([[430, 330], [630, 330], [625, 260], [520, 228], [470, 222], [440, 250]], dtype=np.int32)
-    cv2.fillPoly(frame, [gun + (ox, oy)], (70, 75, 80))
+    mirror = scenario.gun_side == "left"
+
+    def px(x: int) -> int:
+        return W - 1 - x if mirror else x
+
+    gun = np.array([[px(x), y] for x, y in [[430, 330], [630, 330], [625, 260], [520, 228], [470, 222], [440, 250]]],
+                   dtype=np.int32)
+    cv2.fillPoly(frame, [gun + ((-ox if mirror else ox), oy)], (70, 75, 80))
     for k in range(6):  # Struktur auf der Waffe
-        cv2.line(frame, (470 + 25 * k + ox, 240 + oy), (480 + 25 * k + ox, 320 + oy), (120, 125, 130), 3)
+        x0, x1 = px(470 + 25 * k), px(480 + 25 * k)
+        cv2.line(frame, (x0 + ox, 240 + oy), (x1 + ox, 320 + oy), (120, 125, 130), 3)
     if any(0 <= t - s < 0.04 for s in scenario.own_shots):
-        cv2.circle(frame, (462 + ox, 220 + oy), 26, (180, 240, 255), -1)
+        cv2.circle(frame, (px(462) + ox, 220 + oy), 26, (180, 240, 255), -1)
     # Munitionsanzeige auf HUD-Hintergrund
-    cv2.rectangle(frame, (372, 326), (486, 356), (25, 25, 25), -1)
-    cv2.putText(frame, f"{ammo:02d}", (390, 352), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (240, 240, 240), 2, cv2.LINE_AA)
+    ax, ay = scenario.ammo_box
+    cv2.rectangle(frame, (ax, ay), (ax + 114, ay + 30), (25, 25, 25), -1)
+    cv2.putText(frame, f"{ammo:02d}", (ax + 18, ay + 26), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (240, 240, 240), 2, cv2.LINE_AA)
     # Statisches Fadenkreuz
     cx, cy = W // 2, H // 2
     cv2.line(frame, (cx - 6, cy), (cx + 6, cy), (0, 255, 255), 1)
@@ -185,5 +196,16 @@ def sequence(*parts: tuple[float, Callable[[float], CameraState]]) -> Callable[[
             if t >= start:
                 current = fn
         return current(t)
+
+    return motion
+
+
+def jump(at: float, height: float = 0.6, duration: float = 0.6) -> Callable[[float], CameraState]:
+    """Steht und springt bei `at` (Parabel), ohne Kameradrehung."""
+
+    def motion(t: float) -> CameraState:
+        u = (t - at) / duration
+        y = -4 * height * u * (1 - u) if 0 <= u <= 1 else 0.0
+        return CameraState(0.0, 0.0, 0.0, 0 <= u <= 1, y)
 
     return motion

@@ -23,7 +23,7 @@ from collections import deque
 from dataclasses import asdict, dataclass, fields
 from math import isfinite
 from pathlib import Path
-from typing import Literal
+from typing import Callable, Literal
 
 import cv2
 import numpy as np
@@ -151,6 +151,39 @@ class PairMotion:
     rotation_dps: float
     translation_dps: float
     tracks: int
+    direction: np.ndarray | None = None  # Laufrichtung (Kamera: x rechts, y unten, z vorne)
+
+
+def translation_direction(start: np.ndarray, end: np.ndarray, camera: "Camera") -> np.ndarray | None:
+    """Laufrichtung (Einheitsvektor) über die Essential-Matrix: Drehung und Bewegung werden
+    gemeinsam geschätzt, damit eine Seitbewegung nicht teilweise als Drehung verschluckt wird."""
+    if len(start) < 8:
+        return None
+    pp = ((camera.width - 1) / 2, (camera.height - 1) / 2)
+    essential, inliers = cv2.findEssentialMat(start, end, focal=camera.focal, pp=pp,
+                                              method=cv2.RANSAC, prob=0.999, threshold=0.75)
+    if essential is None or essential.shape != (3, 3) or inliers is None or inliers.sum() < 8:
+        return None
+    _, _, t, _ = cv2.recoverPose(essential, start, end, focal=camera.focal, pp=pp, mask=inliers)
+    t = t.ravel()
+    norm = np.linalg.norm(t)
+    return t / norm if norm > 0 else None
+
+
+Direction = Literal["lateral", "forward", "vertical", "diagonal"]
+
+
+def direction_label(t: np.ndarray | None) -> Direction | None:
+    if t is None:
+        return None
+    x, y, z = np.abs(t)
+    if y >= 0.6:
+        return "vertical"   # Sprung, Fall
+    if z >= 0.8:
+        return "forward"    # W/S
+    if x >= 0.8:
+        return "lateral"    # A/D
+    return "diagonal"       # z.B. W+D
 
 
 def measure_pair(before: np.ndarray, after: np.ndarray, dt: float, camera: Camera, mask: np.ndarray) -> PairMotion | None:
@@ -182,11 +215,13 @@ def measure_pair(before: np.ndarray, after: np.ndarray, dt: float, camera: Camer
     spread_x, spread_y = np.ptp(start, axis=0)
     if spread_x < 0.30 * w or spread_y < 0.15 * h:
         return None
-    rotation, residuals = robust_rotation(camera.bearings(start), camera.bearings(end))
+    b_start, b_end = camera.bearings(start), camera.bearings(end)
+    rotation, residuals = robust_rotation(b_start, b_end)
     translation = float(np.percentile(residuals, TRANSLATION_PERCENTILE))
     if translation / dt > 400:  # physikalisch unplausibel → Fehlzuordnung
         return None
-    return PairMotion(rotation_angle(rotation) / dt, translation / dt, len(start))
+    direction = translation_direction(start, end, camera) if translation / dt >= 4.0 else None
+    return PairMotion(rotation_angle(rotation) / dt, translation / dt, len(start), direction)
 
 
 def viewmodel_speed(before: np.ndarray, after: np.ndarray, dt: float) -> float | None:
@@ -205,8 +240,9 @@ def viewmodel_speed(before: np.ndarray, after: np.ndarray, dt: float) -> float |
 class Sample:
     pts: float
     scene: np.ndarray
-    weapon: np.ndarray
-    ammo: np.ndarray
+    weapon: np.ndarray | None = None
+    ammo: np.ndarray | None = None
+    thumb: np.ndarray | None = None  # kleines Farbbild für die Schussliste
 
 
 def classify_movement(translation_dps: float | None, bob: float | None, thr: Thresholds) -> Movement:
@@ -287,6 +323,14 @@ def evaluate_shot(t: float, samples: list[Sample], camera: Camera, mask: np.ndar
     if bobs:
         event["viewmodel"] = round(float(np.median(bobs)), 3)
     event["movement"] = classify_movement(event["translation_dps"], event["viewmodel"], thr)
+    event["direction"] = None
+    if event["movement"] == "moving":
+        directions = [m.direction for m in motions if m.direction is not None]
+        if directions:
+            # Vorzeichen ist mehrdeutig → an der ersten Richtung ausrichten, dann mitteln
+            ref = directions[0]
+            mean = np.mean([d if np.dot(d, ref) >= 0 else -d for d in directions], axis=0)
+            event["direction"] = direction_label(mean / max(np.linalg.norm(mean), 1e-9))
     return event
 
 
@@ -296,33 +340,31 @@ def _resized(img: np.ndarray, width: int) -> np.ndarray:
     return cv2.resize(img, (width, height), interpolation=cv2.INTER_AREA)
 
 
-def _make_sample(pts: float, frame: np.ndarray, weapon_roi: ROI, ammo_roi: ROI) -> Sample:
+def _make_sample(pts: float, frame: np.ndarray, weapon_roi: ROI, ammo_roi: ROI, thumbs: bool = False) -> Sample:
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     return Sample(
         pts=pts,
         scene=cv2.resize(gray, SCENE_SIZE, interpolation=cv2.INTER_AREA),
         weapon=_resized(crop_roi(gray, weapon_roi), WEAPON_WIDTH),
         ammo=_resized(crop_roi(gray, ammo_roi), AMMO_WIDTH),
+        thumb=cv2.resize(frame, SCENE_SIZE, interpolation=cv2.INTER_AREA) if thumbs else None,
     )
 
 
-def analyze_shots(
+def walk_windows(
     info: VideoInfo,
     times: list[float],
-    *,
-    weapon_roi: ROI,
-    ammo_roi: ROI,
-    minimap_roi: ROI,
-    killfeed_roi: ROI,
-    hfov_deg: float = 103.0,
-    thresholds: Thresholds | None = None,
-) -> list[dict]:
-    """Wertet jeden Zeitpunkt in `times` aus. Reihenfolge der Ergebnisse = Reihenfolge der Eingabe."""
-    thr = thresholds or Thresholds()
-    camera = Camera(*SCENE_SIZE, hfov_deg)
-    mask = scene_mask([minimap_roi, killfeed_roi, weapon_roi, ammo_roi])
-    results: list[dict | None] = [None] * len(times)
+    make_sample: Callable[[float, np.ndarray], Sample],
+    on_window: Callable[[int, float, list[Sample]], None],
+    before: float = LOOKBACK + SAMPLE_INTERVAL,
+    after: float = LOOKAHEAD,
+    progress: Callable[[float], None] | None = None,
+) -> None:
+    """Dekodiert das Video einmal von vorne nach hinten und ruft `on_window(index, t, samples)` auf,
+    sobald das Zeitfenster [t - before, t + after] vollständig gelesen ist. Lücken ohne Ereignisse
+    werden übersprungen (Suchen statt Dekodieren)."""
     order = sorted((t, i) for i, t in enumerate(times) if 0 < t <= info.duration)
+    done: set[int] = set()
     if order:
         capture = cv2.VideoCapture(str(info.path), cv2.CAP_FFMPEG)
         samples: deque[Sample] = deque()
@@ -335,15 +377,17 @@ def analyze_shots(
                 if not isfinite(pts) or pts <= previous_pts:
                     continue
                 previous_pts = pts
-                while j < len(order) and pts > order[j][0] + LOOKAHEAD:
+                while j < len(order) and pts > order[j][0] + after:
                     t, index = order[j]
-                    results[index] = evaluate_shot(t, list(samples), camera, mask, thr)
+                    on_window(index, t, list(samples))
+                    done.add(index)
                     j += 1
+                    if progress and j % 25 == 0:
+                        progress(j / len(order))
                 if j >= len(order):
                     break
-                earliest = order[j][0] - LOOKBACK - SAMPLE_INTERVAL
+                earliest = order[j][0] - before
                 if earliest - pts > SEEK_GAP and earliest != last_seek:
-                    # Weit entfernte Ereignisse: vorspulen statt jeden Frame zu dekodieren
                     last_seek = earliest
                     if capture.set(cv2.CAP_PROP_POS_MSEC, (earliest - 0.5) * 1000):
                         samples.clear()
@@ -354,15 +398,62 @@ def analyze_shots(
                 ok, frame = capture.retrieve()
                 if not ok or frame is None:
                     continue
-                samples.append(_make_sample(pts, frame, weapon_roi, ammo_roi))
+                samples.append(make_sample(pts, frame))
                 last_sample = pts
                 while samples and samples[0].pts < earliest:
                     samples.popleft()
         finally:
             capture.release()
         for t, index in order[j:]:
-            results[index] = evaluate_shot(t, list(samples), camera, mask, thr)
-    return [
-        r if r is not None else evaluate_shot(t, [], camera, mask, thr)
-        for r, t in zip(results, times, strict=True)
-    ]
+            on_window(index, t, list(samples))
+            done.add(index)
+    for index, t in enumerate(times):
+        if index not in done:
+            on_window(index, t, [])
+    if progress:
+        progress(1.0)
+
+
+def analyze_shots(
+    info: VideoInfo,
+    times: list[float],
+    *,
+    weapon_roi: ROI,
+    ammo_roi: ROI,
+    minimap_roi: ROI,
+    killfeed_roi: ROI,
+    hfov_deg: float = 103.0,
+    thresholds: Thresholds | None = None,
+    thumbnail_dir: Path | None = None,
+    max_thumbnails: int = 400,
+    progress: Callable[[float], None] | None = None,
+) -> list[dict]:
+    """Wertet jeden Zeitpunkt in `times` aus. Reihenfolge der Ergebnisse = Reihenfolge der Eingabe.
+
+    Mit `thumbnail_dir` wird für jeden eigenen Schuss ein kleines Bild kurz vor dem Schuss gespeichert.
+    """
+    thr = thresholds or Thresholds()
+    camera = Camera(*SCENE_SIZE, hfov_deg)
+    mask = scene_mask([minimap_roi, killfeed_roi, weapon_roi, ammo_roi])
+    results: list[dict | None] = [None] * len(times)
+    thumbs = {"count": 0}
+    if thumbnail_dir is not None:
+        thumbnail_dir.mkdir(parents=True, exist_ok=True)
+
+    def on_window(index: int, t: float, samples: list[Sample]) -> None:
+        event = evaluate_shot(t, samples, camera, mask, thr)
+        if thumbnail_dir is not None and event["own"] and thumbs["count"] < max_thumbnails:
+            before = [s for s in samples if s.pts <= t - GUARD and s.thumb is not None]
+            if before:
+                name = f"s{index:04d}.jpg"
+                cv2.imwrite(str(thumbnail_dir / name), before[-1].thumb, [cv2.IMWRITE_JPEG_QUALITY, 72])
+                event["thumb"] = name
+                thumbs["count"] += 1
+        results[index] = event
+
+    walk_windows(
+        info, times,
+        lambda pts, frame: _make_sample(pts, frame, weapon_roi, ammo_roi, thumbs=thumbnail_dir is not None),
+        on_window, progress=progress,
+    )
+    return [r for r in results if r is not None]

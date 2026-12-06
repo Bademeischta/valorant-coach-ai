@@ -26,12 +26,25 @@ COACH_LLM_BACKEND=mock python -m coach serve
 In Valorant streuen Waffen in Bewegung extrem. Der Coach misst deshalb für jeden eigenen Schuss, ob du dich in den 0,2 Sekunden davor noch bewegt hast:
 
 1. **Schusskandidaten aus dem Ton:** Jeder scharfe Knall in der Tonspur ist ein Kandidat, auch einzelne Taps.
-2. **Eigener Schuss?** Direkt nach dem eigenen Schuss springen Waffenmodell (Rückstoß, Mündungsfeuer) und Munitionsanzeige. Bei Gegnerschüssen, Teammates und Utility passiert dort nichts – diese Geräusche fallen raus.
-3. **Maus oder Körper?** Getrackte Bildpunkte werden über das feste Valorant-Sichtfeld (103°) in Blickrichtungen umgerechnet. Eine reine Kameradrehung bewegt alle Richtungen gleich, egal wie weit ein Objekt entfernt ist. Was diese Drehung nicht erklärt – nahe Objekte ziehen schneller vorbei als ferne, beim Vorwärtslaufen läuft das Bild auseinander –, ist Körperbewegung. Zusätzlich wird das Wippen der Waffe gemessen.
+2. **Eigener Schuss?** Direkt nach dem eigenen Schuss springen Waffenmodell (Rückstoß, Mündungsfeuer) und Munitionsanzeige. Bei Gegnerschüssen, Teammates und Utility passiert dort nichts – diese Geräusche fallen raus. Mitten im Spray verdeckt der Rückstoß den nächsten Schuss, deshalb zählen Kugeln direkt nach einem eigenen Schuss mit.
+3. **Maus oder Körper?** Getrackte Bildpunkte werden über das feste Valorant-Sichtfeld (103°) in Blickrichtungen umgerechnet. Eine reine Kameradrehung bewegt alle Richtungen gleich, egal wie weit ein Objekt entfernt ist. Was diese Drehung nicht erklärt – nahe Objekte ziehen schneller vorbei als ferne, beim Vorwärtslaufen läuft das Bild auseinander –, ist Körperbewegung. Zusätzlich wird das Wippen der Waffe gemessen (außer direkt nach einem Schuss, da wackelt sie vom Rückstoß).
+4. **Richtung:** Aus Drehung und Bewegung gemeinsam (Essential-Matrix) ergibt sich, ob du seitlich (A/D), vor/zurück (W/S), diagonal oder im Sprung geschossen hast.
 
-Ein Flick direkt vor dem Schuss zählt deshalb **nicht** als Fehler, Laufen, Gehen, Abbremsen und Springen schon. Der Report zeigt den Anteil der Schüsse in Bewegung, jeden einzelnen Schuss zum Anklicken im Video und – nach der Kalibrierung – eine Einschätzung mit passenden Drills.
+Ein Flick direkt vor dem Schuss zählt deshalb **nicht** als Fehler, Laufen, Gehen, Abbremsen und Springen schon.
 
-### Kalibrieren in der Range (ca. 10 Minuten, einmalig)
+**Der Report zeigt:**
+
+- den Anteil der eigenen Schüsse in Bewegung, zusätzlich nur für den ersten Schuss jedes Duells,
+- Bewegungsrichtung und Schussart (Tap, Burst, Spray), inklusive Sprays, die du in Bewegung begonnen hast,
+- eine Galerie aller eigenen Schüsse mit Vorschaubild kurz vor dem Schuss, filterbar und mit einem Klick im Video abspielbar,
+- deinen Verlauf über alle analysierten Matches als Diagramm und als Vergleich mit der letzten Analyse,
+- nach der Kalibrierung eine Einschätzung mit passenden Drills, etwa „Schüsse in Bewegung“ oder „Schüsse im Sprung“, mit Tipps je nach Richtung.
+
+### HUD wird automatisch erkannt
+
+Welche Bildbereiche bei deinen Schüssen zucken, findet der Coach pro Video selbst: Er vergleicht über viele Schussgeräusche, welche Stellen direkt nach dem Knall sprunghaft reagieren. So funktioniert die Erkennung auch mit anderer HUD-Skalierung, Auflösung oder Linkshänder-Waffenmodell. Im Report kannst du unter „HUD automatisch erkannt“ ansehen, was gefunden wurde (rot = reagiert auf Schüsse, grün = Bereich für die Bewegungsmessung). Sind zu wenige eigene Schüsse im Video (etwa unter einem Drittel der Geräusche), gelten die eingestellten Kästen.
+
+### Kalibrieren (ca. 10 Minuten, einmalig)
 
 Ohne Kalibrierung arbeitet der Coach mit Standardschwellen und gibt nur Zahlen aus, kein Urteil. Mit vier kurzen Range-Clips passt er die Schwellen an deine Aufnahme an (Auflösung, Bildrate, HUD) und zeigt dir, wie zuverlässig die Messung bei dir ist.
 
@@ -39,27 +52,29 @@ Nimm in der Range mit deinen normalen Aufnahme-Einstellungen je einen Clip von 3
 
 | Clip | Was du machst |
 |---|---|
-| `stehend.mp4` | Stillstehen und schießen |
-| `laufend.mp4` | Dauerhaft seitlich laufen (A/D) und dabei schießen |
-| `counterstrafe.mp4` | Laufen, Gegentaste antippen, im Stillstand schießen, weiterlaufen |
-| `flick.mp4` | Stillstehen, Maus schnell zu einem Ziel reißen, schießen |
+| Stehend | Stillstehen und schießen |
+| Im Laufen | Dauerhaft seitlich laufen (A/D) und dabei schießen |
+| Counter-Strafe | Laufen, Gegentaste antippen, im Stillstand schießen, weiterlaufen |
+| Flick | Stillstehen, Maus schnell zu einem Ziel reißen, schießen |
+
+**Im Browser:** Tab „Kalibrierung“ öffnen, die Clips in die vier Felder ziehen, „Kalibrieren“ klicken. Die Seite zeigt danach pro Clip-Art, wie viele Schüsse richtig erkannt wurden.
+
+**Oder per Kommandozeile:**
 
 ```bash
 python -m coach calibrate --still stehend.mp4 --moving laufend.mp4 \
   --counter-strafe counterstrafe.mp4 --flick flick.mp4
 ```
 
-Das Ergebnis landet in `data/calibration.json` und wird bei jeder Analyse automatisch verwendet. Die Ausgabe zeigt pro Clip-Art, wie viele Schüsse richtig erkannt wurden. Liegt ein Wert deutlich unter 100 %, prüfe zuerst die HUD-Bereiche.
+Das Ergebnis landet in `data/calibration.json` und wird bei jeder Analyse automatisch verwendet. Liegt ein Wert deutlich unter 100 %, prüfe zuerst die HUD-Bereiche.
 
 ### HUD-Bereiche prüfen
-
-Die Eigen-Schuss-Erkennung schaut auf Waffenmodell und Munitionsanzeige. Bei anderer HUD-Skalierung oder linkshändigem Waffenmodell können die Standardbereiche danebenliegen:
 
 ```bash
 python -m coach hud-check mein_match.mp4 --time 30
 ```
 
-Das erzeugt `hud-check.jpg` mit eingezeichneten Bereichen. Grün ist der Bereich für die Bewegungsmessung. Passt ein Kasten nicht, setze in der `.env` z.B. `COACH_WEAPON_ROI=0.58,0.55,0.98,0.90` oder `COACH_AMMO_ROI=0.58,0.90,0.76,0.99` (normierte Koordinaten x0,y0,x1,y1).
+Das erzeugt `hud-check.jpg` mit den Bereichen, die auch die Analyse verwenden würde, inklusive automatischer Erkennung. Willst du feste Kästen erzwingen, setze `COACH_AUTO_HUD=false` und in der `.env` z.B. `COACH_WEAPON_ROI=0.58,0.55,0.98,0.90` oder `COACH_AMMO_ROI=0.58,0.90,0.76,0.99` (normierte Koordinaten x0,y0,x1,y1).
 
 ### Vergleich mit Pro-POVs
 
@@ -75,6 +90,7 @@ Für einen fairen Vergleich sollten Auflösung, Bildrate und Tonmischung ähnlic
 
 - Die Messung braucht synchronen Spielton. Ohne Ton keine Schüsse.
 - Rauch, Blitze und sehr dunkle Szenen ohne Struktur lassen sich nicht messen und erscheinen als „unklar“.
+- Am höchsten Punkt eines Sprungs bewegt sich das Bild kaum – solche Schüsse werden oft nicht als Sprung erkannt.
 - Die Tests prüfen die Messung an gerenderten 3D-Szenen mit bekannter Bewegung. Wie gut sie bei deinen Aufnahmen trifft, zeigt die Kalibrierung.
 
 ## Experimentelle Szenenreferenzen

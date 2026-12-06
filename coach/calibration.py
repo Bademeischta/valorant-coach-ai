@@ -15,22 +15,16 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from typing import Callable
 
-import cv2
 import numpy as np
 
 from coach.config import Settings
 from coach.video.audio import analyze_audio
-from coach.video.frames import extract_frame
+from coach.video.hud_detect import detect_hud_regions
+from coach.video.hud_overlay import save_hud_overlay
 from coach.video.probe import probe_video
-from coach.video.shots import (
-    BOTTOM_HUD_ROI,
-    CROSSHAIR_ROI,
-    Thresholds,
-    analyze_shots,
-    classify_movement,
-    scene_mask,
-)
+from coach.video.shots import Thresholds, analyze_shots, classify_movement
 
 LABELS: dict[str, str] = {
     "still": "Stehend geschossen",
@@ -120,10 +114,19 @@ def _values(events: list[dict], key: str) -> list[float]:
     return [float(e[key]) for e in events if e.get(key) is not None]
 
 
-def calibrate(clips: dict[str, list[Path]], settings: Settings) -> dict:
+def calibrate(
+    clips: dict[str, list[Path]],
+    settings: Settings,
+    progress: Callable[[float, str], None] | None = None,
+) -> dict:
     if not clips.get("still") or not clips.get("moving"):
         raise CalibrationError("Mindestens je ein Clip 'stehend' (--still) und 'im Laufen' (--moving) wird gebraucht.")
-    features = [collect_clip(Path(p), label, settings) for label, paths in clips.items() for p in paths]
+    todo = [(label, Path(p)) for label, paths in clips.items() for p in paths]
+    features = []
+    for i, (label, path) in enumerate(todo):
+        if progress:
+            progress(0.05 + 0.9 * i / len(todo), f"Werte Clip {i + 1}/{len(todo)} aus ({LABELS.get(label, label)}) …")
+        features.append(collect_clip(path, label, settings))
     by_label: dict[str, list[dict]] = {label: [] for label in LABELS}
     for f in features:
         by_label[f.label].extend(f.shots)
@@ -260,29 +263,14 @@ def format_report(result: dict) -> str:
 # ---------------------------------------------------------------------------
 # HUD-Check: Zeigt, welche Bildbereiche die Analyse verwendet
 # ---------------------------------------------------------------------------
-def hud_check(video: Path, t: float, settings: Settings, out: Path) -> Path:
-    img = extract_frame(video, t)
-    h, w = img.shape[:2]
-    mask = cv2.resize(scene_mask([settings.minimap_roi, settings.killfeed_roi, settings.weapon_roi, settings.ammo_roi]),
-                      (w, h), interpolation=cv2.INTER_NEAREST)
-    tint = img.copy()
-    tint[mask > 0] = (0.6 * tint[mask > 0] + 0.4 * np.array([60, 200, 60])).astype(np.uint8)
-    boxes = [
-        ("Minimap", settings.minimap_roi, (255, 160, 60)),
-        ("Killfeed", settings.killfeed_roi, (60, 160, 255)),
-        ("Waffe", settings.weapon_roi, (60, 60, 255)),
-        ("Munition", settings.ammo_roi, (40, 220, 255)),
-        ("Fadenkreuz (ignoriert)", CROSSHAIR_ROI, (200, 200, 200)),
-        ("HUD unten (ignoriert)", BOTTOM_HUD_ROI, (150, 150, 150)),
-    ]
-    for name, roi, color in boxes:
-        x0, y0, x1, y1 = roi
-        p0, p1 = (int(x0 * w), int(y0 * h)), (int(x1 * w) - 1, int(y1 * h) - 1)
-        cv2.rectangle(tint, p0, p1, color, max(2, w // 640))
-        cv2.putText(tint, name, (p0[0] + 6, p0[1] + int(22 * w / 1280) + 4), cv2.FONT_HERSHEY_SIMPLEX,
-                    0.6 * w / 1280, color, max(1, w // 960), cv2.LINE_AA)
-    cv2.putText(tint, "Gruen = Bereich fuer die Bewegungsmessung", (12, h - 14), cv2.FONT_HERSHEY_SIMPLEX,
-                0.6 * w / 1280, (60, 230, 60), max(1, w // 960), cv2.LINE_AA)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    cv2.imwrite(str(out), tint, [cv2.IMWRITE_JPEG_QUALITY, 90])
-    return out
+def hud_check(video: Path, t: float, settings: Settings, out: Path, detect: bool = True) -> tuple[Path, dict | None]:
+    """Zeichnet die Bereiche ein. Mit `detect` werden Waffe/Munition wie in der Analyse automatisch gesucht."""
+    weapon_roi = ammo_roi = heat = None
+    detection = None
+    if detect and settings.auto_hud:
+        info = probe_video(video)
+        if info.has_audio:
+            found = detect_hud_regions(info, analyze_audio(video).shot_candidates(settings.max_shot_candidates))
+            weapon_roi, ammo_roi, heat = found.weapon_roi, found.ammo_roi, found.heat
+            detection = found.to_dict()
+    return save_hud_overlay(video, t, settings, out, weapon_roi, ammo_roi, heat, width=10_000), detection

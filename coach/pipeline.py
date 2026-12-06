@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -68,25 +69,45 @@ class Analyzer:
 
     # ------------------------------------------------------------------ Signale
     def detect_moments(self, info: VideoInfo, progress: ProgressFn = _noop, max_moments: int | None = None) -> list[Moment]:
-        moments, _ = self._detect_signals(info, progress, max_moments)
+        moments, _, _ = self._detect_signals(info, progress, max_moments)
         return moments
 
     def _detect_signals(
-        self, info: VideoInfo, progress: ProgressFn, max_moments: int | None = None,
-    ) -> tuple[list[Moment], list[float]]:
+        self,
+        info: VideoInfo,
+        progress: ProgressFn,
+        max_moments: int | None = None,
+        shot_task: Callable[[list[float], Callable[[float], None]], dict] | None = None,
+    ) -> tuple[list[Moment], list[float], dict | None]:
+        """Ton (schnell) zuerst, danach Killfeed-Scan und – falls gewünscht – Schussanalyse parallel."""
         s = self.settings
-        progress(0.04, "Suche Gefechte über Schussgeräusche und Killfeed …")
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            audio_f = pool.submit(analyze_audio, info.path) if info.has_audio else None
-            kf_f = pool.submit(
-                find_killfeed_events, info.path, s.killfeed_roi, s.killfeed_ref_roi, s.killfeed_fps,
-                (info.width, info.height), info.duration,
-                lambda f: progress(0.04 + 0.21 * f, f"Scanne Video nach Gefechten … {int(f * 100)} %"),
-            )
-            audio = audio_f.result() if audio_f else None
-            kills = kf_f.result()
+        progress(0.03, "Lese Tonspur …")
+        audio = analyze_audio(info.path) if info.has_audio else None
         clusters = audio.clusters if audio else []
         candidates = audio.shot_candidates(s.max_shot_candidates) if audio else []
+        span = 0.84 if shot_task else 0.21
+        fractions: dict[str, float] = {"kf": 0.0, **({"shots": 0.0} if shot_task else {})}
+        lock = threading.Lock()
+
+        def update(key: str, fraction: float) -> None:
+            with lock:
+                fractions[key] = fraction
+                overall = sum(fractions.values()) / len(fractions)
+                if shot_task:
+                    stage = (f"Scanne Video: Killfeed {int(fractions['kf'] * 100)} % · "
+                             f"Schüsse {int(fractions['shots'] * 100)} %")
+                else:
+                    stage = f"Scanne Video nach Gefechten … {int(overall * 100)} %"
+            progress(0.04 + span * overall, stage)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            kf_f = pool.submit(
+                find_killfeed_events, info.path, s.killfeed_roi, s.killfeed_ref_roi, s.killfeed_fps,
+                (info.width, info.height), info.duration, lambda f: update("kf", f),
+            )
+            shots_f = pool.submit(shot_task, candidates, lambda f: update("shots", f)) if shot_task else None
+            kills = kf_f.result()
+            shots = shots_f.result() if shots_f else None
         log.info("Signale: %d Audio-Cluster, %d Schusskandidaten, %d Killfeed-Ereignisse",
                  len(clusters), len(candidates), len(kills))
         moments = build_moments(
@@ -95,7 +116,7 @@ class Analyzer:
             min_moments=s.min_moments,
             max_len=s.max_moment_seconds,
         )
-        return moments, candidates
+        return moments, candidates, shots
 
     # ---------------------------------------------------------------- Überblick
     def _overview(self, info: VideoInfo, hints: dict, usage: Usage) -> dict:
@@ -256,6 +277,7 @@ class Analyzer:
         tone: str | None = "direkt",
         history: list[dict] | None = None,
         progress: ProgressFn = _noop,
+        shot_history: list[dict] | None = None,
     ) -> dict:
         hints = {k: v for k, v in (hints or {}).items() if v}
         local_model = None
@@ -279,13 +301,19 @@ class Analyzer:
         if info.duration < 2:
             raise AnalysisError("Das Video ist zu kurz für eine Analyse.")
 
-        moments, candidates = self._detect_signals(info, progress)
-        shots = None
-        if self.backend is None:
-            progress(0.26, f"Prüfe {len(candidates)} Schusskandidaten: eigener Schuss? In Bewegung? …")
+        local = self.backend is None
+        shot_task = None
+        if local:
             thresholds, calibrated = load_thresholds(self.settings.calibration_path)
-            shots = shot_metrics(info, candidates, self.settings, thresholds, calibrated)
-        else:
+
+            def shot_task(candidates: list[float], prog: Callable[[float], None]) -> dict:
+                return shot_metrics(
+                    info, candidates, self.settings, thresholds, calibrated,
+                    thumbnail_dir=frames_dir, progress=prog, hud_preview=frames_dir / "hud.jpg",
+                )
+
+        moments, _, shots = self._detect_signals(info, progress, shot_task=shot_task)
+        if not local:
             progress(0.26, f"{len(moments)} Schlüsselmomente gefunden. Erstelle Match-Überblick …")
 
         overview: dict | None = None
@@ -301,8 +329,10 @@ class Analyzer:
         results: list[dict] = []
         total = len(moments)
 
+        base, width = (0.88, 0.08) if local else (0.35, 0.53)
+
         def tick(done: int) -> None:
-            progress(0.35 + 0.53 * done / max(1, total), f"Analysiere Momente … {done}/{total}")
+            progress(base + width * done / max(1, total), f"Analysiere Momente … {done}/{total}")
 
         tick(0)
         if moments:
@@ -323,9 +353,9 @@ class Analyzer:
             first_error = next((m.get("error") for m in results if m.get("error")), None)
             raise AnalysisError(first_error or "Es konnte kein Moment analysiert werden.")
 
-        progress(0.9, "Erstelle Report …")
+        progress(0.96 if local else 0.9, "Erstelle Report …")
         if shots is not None:
-            report = summarize(shots, results).model_dump()
+            report = summarize(shots, results, shot_history or []).model_dump()
         else:
             try:
                 report = self._report(overview, results, hints, tone, history or [], usage)

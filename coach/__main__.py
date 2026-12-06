@@ -99,11 +99,16 @@ def cmd_hud_check(args: argparse.Namespace) -> None:
     from coach.video.probe import VideoError
 
     try:
-        out = hud_check(args.video, args.time, get_settings(), args.out)
+        out, detection = hud_check(args.video, args.time, get_settings(), args.out)
     except VideoError as e:
         raise SystemExit(f"HUD-Check fehlgeschlagen: {e}") from e
     print(f"Bild mit den Analysebereichen gespeichert: {out}")
-    print("Passen Waffen- und Munitionskasten nicht, setze COACH_WEAPON_ROI / COACH_AMMO_ROI in der .env.")
+    if detection and (detection["weapon_roi"] or detection["ammo_roi"]):
+        print(f"Automatisch erkannt (aus {detection['events']} Schussgeräuschen): "
+              f"Waffe {detection['weapon_roi']}, Munition {detection['ammo_roi']}")
+    else:
+        print("Keine automatische Erkennung möglich (zu wenige eigene Schüsse) – es gelten die eingestellten Kästen.")
+    print("Passen die Kästen nicht, setze COACH_WEAPON_ROI / COACH_AMMO_ROI in der .env.")
 
 
 def cmd_train(args: argparse.Namespace) -> None:
