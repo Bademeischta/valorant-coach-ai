@@ -1,0 +1,26 @@
+# Ungefähre Erfahrungswerte zur Einordnung – KEINE offiziellen Statistiken.
+# Werte schwanken stark nach Rolle, Agent und Matchverlauf. Nur als grobe Orientierung nutzen.
+disclaimer: "Grobe Richtwerte aus der Community; Abweichungen sind normal."
+tiers:
+  - tier: "Eisen–Silber"
+    headshot_rate: "ca. 8–14 %"
+    expectations: "Fadenkreuz oft unter Kopfhöhe, häufig Schießen in Bewegung, Utility selten zielgerichtet."
+  - tier: "Gold–Platin"
+    headshot_rate: "ca. 14–19 %"
+    expectations: "Grundlagen vorhanden, aber inkonsistent; Re-Peeks und fehlende Trades häufig."
+  - tier: "Diamant–Aufgestiegen"
+    headshot_rate: "ca. 18–23 %"
+    expectations: "Solide Mechanik; Fehler vor allem in Timing, Spacing und Utility-Synergie."
+  - tier: "Unsterblich–Radiant"
+    headshot_rate: "ca. 21–27 %"
+    expectations: "Sehr konsistent; Unterschiede in Entscheidungen, Tempo und Info-Verwertung."
+  - tier: "Pro (VCT)"
+    headshot_rate: "ca. 23–30 %"
+    expectations: "Basics vollständig automatisiert, Trading/Spacing extrem diszipliniert, Utility auf die Sekunde."
+pro_habits:
+  - "Fadenkreuz praktisch immer auf Kopfhöhe und an der nächsten gefährlichen Kante."
+  - "Vor jedem Schuss stillstehen (Counter-Strafe), außer bei bewusster Nahkampf-Bewegung."
+  - "Jedes Duell möglichst isoliert (1v1) und mit Trade-Partner in der Nähe."
+  - "Kein Re-Peek desselben Winkels nach gegebener Info ohne neue Utility oder Positionswechsel."
+  - "Utility mit klarem Zweck und Follow-up; niemand stirbt mit voller Utility."
+  - "Minimap und Sound ständig ausgewertet, Rotationen auf Info statt auf Gefühl."

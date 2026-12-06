@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+
+# Local data (uploads, analyses, pro library)
+data/
+*.mp4
+*.mkv
+*.mov
+*.webm
+
+# Secrets
+.env
