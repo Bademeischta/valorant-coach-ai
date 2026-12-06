@@ -63,9 +63,11 @@ def test_train_and_coach_through_upload(synth_video, tmp_path):
         assert baseline["backend"] == "local"
         assert baseline["model"] is None
         assert baseline["moments"][0]["analysis"] is None
-        metrics = baseline["metrics"]["shot_motion"]
+        metrics = baseline["metrics"]["shots"]
+        # Das Testvideo hat Schussgeräusche, aber keine Waffe im Bild → keine eigenen Schüsse
         assert metrics["candidates"] >= 4
-        assert metrics["measured"] + metrics["unknown"] == metrics["candidates"]
+        assert metrics["status"] == "no_own_shots" and metrics["own_shots"] == 0
+        assert metrics["other_sounds"] + metrics["unverified"] == metrics["candidates"]
 
         subprocess.run(
             [sys.executable, "-m", "coach", "train", str(manifest), "--output", str(settings.local_model_path)],
@@ -83,9 +85,9 @@ def test_train_and_coach_through_upload(synth_video, tmp_path):
         assert first["analysis"] is None
         assert first["model_match"]["source"] == reference["source"]
         assert first["model_match"]["reference"]["title"] == reference["analysis"]["title"]
-        assert result["metrics"]["shot_motion"] == metrics
+        assert result["metrics"]["shots"] == metrics
         assert result["report"]["overall_score"] is None
         assert result["report"]["weaknesses"] == []
         assert result["report"]["training_plan"] == []
         markdown = client.get(f"{job_path}/report.md").text
-        assert "Bildbewegung" in markdown and reference["source"] in markdown
+        assert "Schüsse in Bewegung" in markdown and reference["source"] in markdown

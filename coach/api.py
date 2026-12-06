@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -18,7 +19,7 @@ from coach.pro_library import ProLibrary
 from coach.report_md import to_markdown
 
 WEB_DIR = Path(__file__).parent / "web"
-FRAME_NAME = re.compile(r"^m\d{2}_f\d{1,2}\.jpg$")
+FRAME_NAME = re.compile(r"^(m\d{2}_f\d{1,2}|s\d{4}|hud)\.jpg$")
 VIDEO_TYPES = {".mp4": "video/mp4", ".m4v": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime",
                ".mkv": "video/x-matroska", ".avi": "video/x-msvideo"}
 CHUNK = 1024 * 1024
@@ -44,12 +45,12 @@ def create_app(settings: Settings | None = None, analyzer_factory=None) -> FastA
     app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
 
     # ---------------------------------------------------------------- Helfer
-    async def save_upload(file: UploadFile, target_dir: Path) -> Path:
+    async def save_upload(file: UploadFile, target_dir: Path, stem: str = "input") -> Path:
         ext = Path(file.filename or "").suffix.lower()
         if ext not in ALLOWED_VIDEO_EXTENSIONS:
             raise HTTPException(400, f"Dateityp {ext or '?'} wird nicht unterstützt. Erlaubt: "
                                      + ", ".join(sorted(ALLOWED_VIDEO_EXTENSIONS)))
-        target = target_dir / f"input{ext}"
+        target = target_dir / f"{stem}{ext}"
         limit = settings.max_upload_mb * 1024 * 1024
         size = 0
         with open(target, "wb") as out:
@@ -82,6 +83,7 @@ def create_app(settings: Settings | None = None, analyzer_factory=None) -> FastA
             "version": __version__,
             "backend": settings.llm_backend,
             "has_model": settings.llm_backend == "local" and settings.local_model_path.is_file(),
+            "calibrated": settings.calibration_path.is_file(),
             "max_moments": settings.max_moments,
             "max_upload_mb": settings.max_upload_mb,
             "maps": sorted(knowledge.maps().keys()),
@@ -217,6 +219,57 @@ def create_app(settings: Settings | None = None, analyzer_factory=None) -> FastA
     @app.get("/api/pro/jobs")
     def list_pro_jobs() -> list[dict]:
         return store.list("pro_ingest")
+
+    # ------------------------------------------------------------- Verlauf
+    @app.get("/api/progress")
+    def progress_history() -> list[dict]:
+        return store.shot_history(limit=30)
+
+    # --------------------------------------------------------- Kalibrierung
+    @app.get("/api/calibration")
+    def get_calibration() -> dict:
+        path = settings.calibration_path
+        if not path.is_file():
+            return {"calibrated": False, "result": None}
+        try:
+            return {"calibrated": True, "result": json.loads(path.read_text(encoding="utf-8"))}
+        except (OSError, ValueError):
+            return {"calibrated": False, "result": None}
+
+    @app.delete("/api/calibration", status_code=204)
+    def reset_calibration() -> None:
+        settings.calibration_path.unlink(missing_ok=True)
+
+    @app.post("/api/calibration", status_code=201)
+    async def start_calibration(
+        still: list[UploadFile] | None = File(None),
+        moving: list[UploadFile] | None = File(None),
+        counter_strafe: list[UploadFile] | None = File(None),
+        flick: list[UploadFile] | None = File(None),
+    ) -> dict:
+        uploads = {"still": still or [], "moving": moving or [], "counter_strafe": counter_strafe or [],
+                   "flick": flick or []}
+        if not uploads["still"] or not uploads["moving"]:
+            raise HTTPException(400, "Mindestens ein Clip „stehend“ und ein Clip „im Laufen“ wird gebraucht.")
+        count = sum(len(v) for v in uploads.values())
+        job = store.create("calibration", f"{count} Range-Clips", clips={})
+        clips: dict[str, list[str]] = {}
+        try:
+            for label, files in uploads.items():
+                for i, file in enumerate(files[:5]):
+                    path = await save_upload(file, store.dir(job["id"]), stem=f"{label}_{i}")
+                    clips.setdefault(label, []).append(path.name)
+        except HTTPException:
+            store.delete(job["id"])
+            raise
+        store.update(job["id"], clips=clips)
+        runner.submit(job["id"])
+        return store.get(job["id"])
+
+    @app.get("/api/calibration/jobs/{job_id}")
+    def get_calibration_job(job_id: str) -> dict:
+        job = get_job(job_id, "calibration")
+        return {"job": job, "result": store.result(job_id) if job["status"] == "done" else None}
 
     @app.get("/api/pro/jobs/{job_id}")
     def get_pro_job(job_id: str) -> dict:

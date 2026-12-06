@@ -67,7 +67,7 @@ def _features(frames: list[np.ndarray]) -> np.ndarray:
         for frame in gray
         for dx, dy in ((1, 0), (0, 1))
     ])
-    changes = np.concatenate([_pool(np.abs(after - before)) for before, after in zip(gray, gray[1:])])
+    changes = np.concatenate([_pool(np.abs(after - before)) for before, after in zip(gray, gray[1:], strict=False)])
     # Normierung pro Merkmalsgruppe, damit die Anzahl der Werte ihr Gewicht nicht verändert.
     return np.concatenate([
         values * np.float32((weight / values.size) ** 0.5)
