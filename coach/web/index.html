@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Valorant Coach AI</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="#/new">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <span class="brand-text">VALO<b>COACH</b></span>
+      <span class="chip chip-ai">AI</span>
+    </a>
+    <nav class="tabs">
+      <a href="#/new" data-tab="analysis">Analyse</a>
+      <a href="#/pro" data-tab="pro">Pro-Bibliothek</a>
+    </nav>
+    <div id="backend-pill" class="pill" title="KI-Backend">…</div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar" id="sidebar">
+      <a class="btn btn-primary btn-block" href="#/new">+ Neue Analyse</a>
+      <h3 class="side-title">Deine Analysen</h3>
+      <ul id="history" class="history"></ul>
+    </aside>
+    <main id="main" class="main"></main>
+  </div>
+
+  <div id="lightbox" class="lightbox" hidden>
+    <img alt="Frame in groß">
+    <div class="lightbox-caption"></div>
+  </div>
+
+  <footer class="footer">
+    Valorant Coach AI ist ein Fan-Projekt und nicht mit Riot Games verbunden. Analysen sind KI-Einschätzungen und können Fehler enthalten.
+  </footer>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

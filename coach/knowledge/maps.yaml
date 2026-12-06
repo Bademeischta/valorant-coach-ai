@@ -1,0 +1,13 @@
+# Karten mit Kurzhinweisen. Der aktive Map-Pool wechselt je Akt – Liste einfach anpassen.
+Abyss:    {sites: 2, notes: "Offene Kartenränder (Absturzgefahr), viele vertikale Winkel."}
+Ascent:   {sites: 2, notes: "Mid-Control entscheidend, schließbare Türen auf beiden Sites."}
+Bind:     {sites: 2, notes: "Kein Mid, Teleporter für schnelle Rotationen/Fakes, enge Chokes."}
+Breeze:   {sites: 2, notes: "Sehr große Karte, lange Sichtlinien (Operator-Karte)."}
+Corrode:  {sites: 2, notes: "Neuere Karte – Callouts ggf. aus dem Spiel übernehmen."}
+Fracture: {sites: 2, notes: "Angreifer kommen von beiden Seiten, Verteidiger spawnen in der Mitte."}
+Haven:    {sites: 3, notes: "Drei Sites, Garage/Mid-Control für Rotationen, lange Wege für Verteidiger."}
+Icebox:   {sites: 2, notes: "Viel Vertikalität, Ziplines, viele Off-Angles."}
+Lotus:    {sites: 3, notes: "Drei Sites, Drehtüren (Geräusch!), zerstörbare Wand."}
+Pearl:    {sites: 2, notes: "Lange Mid, klassisches Layout ohne Spezialmechanik."}
+Split:    {sites: 2, notes: "Viele Höhenunterschiede (Heaven/Rafters), Seile, Mid-Control wichtig."}
+Sunset:   {sites: 2, notes: "Mid-Control (Courtyard/Tiles) bestimmt Rotationen."}

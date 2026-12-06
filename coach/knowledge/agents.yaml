@@ -1,0 +1,17 @@
+# Agent → Rolle und Kernaufgabe (Pro-Erwartung). Neue Agenten einfach ergänzen.
+duelist:
+  role_de: Duelist
+  job: Platz auf Site schaffen, erster Kontakt, eigene Mobilität/Flash für den Entry nutzen, Trades für das Team ermöglichen.
+  agents: [Jett, Raze, Reyna, Phoenix, Yoru, Neon, Iso, Waylay]
+initiator:
+  role_de: Initiator
+  job: Info vor dem Peek holen, Flashes/Stuns für Teammates timen, Executes vorbereiten und Retakes einleiten.
+  agents: [Sova, Breach, Skye, KAY/O, Fade, Gekko, Tejo]
+controller:
+  role_de: Controller
+  job: Sichtlinien mit Smokes schneiden, Execute- und Post-Plant-Smokes, Re-Smokes, lange leben und Retakes mit Utility ermöglichen.
+  agents: [Brimstone, Omen, Viper, Astra, Harbor, Clove]
+sentinel:
+  role_de: Sentinel
+  job: Flanken absichern, Site-Setups, die Zeit kaufen und Info liefern, Anker-Rolle, Rotationen erkennen.
+  agents: [Killjoy, Cypher, Sage, Chamber, Deadlock, Vyse, Veto]
