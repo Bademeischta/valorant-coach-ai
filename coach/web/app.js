@@ -293,9 +293,55 @@ function renderShotMotion(metric, seek) {
       : null);
 }
 
+const SHOT_MOVEMENT = { moving: ["in Bewegung", "bad"], still: ["im Stillstand", "good"], unclear: ["unklar", ""] };
+const SHOTS_STATUS = {
+  no_audio: "Das Video enthält keine Tonspur – ohne Schussgeräusche keine Messung.",
+  no_candidates: "In der Tonspur wurden keine Schussgeräusche gefunden.",
+  no_own_shots: "Kein eigener Schuss erkennbar. Wahrscheinlich passen Waffen- oder Munitionsbereich nicht zu deinem HUD – prüfe das mit `python -m coach hud-check video.mp4`.",
+  unmeasurable: "Bei keinem eigenen Schuss ließ sich die Bewegung davor sicher messen.",
+};
+const fmtPct = (v) => new Intl.NumberFormat("de-DE", { style: "percent", maximumFractionDigits: 0 }).format(v);
+
+function renderShots(metric, seek) {
+  if (!metric) return null;
+  const hasRatio = Number.isFinite(metric.moving_ratio);
+  let tone = "";
+  if (hasRatio && metric.calibrated) tone = metric.moving_ratio >= 0.2 ? "bad" : metric.moving_ratio <= 0.1 ? "good" : "warn";
+  const stat = (label, value) => h("div", { class: "stat" }, h("b", {}, value ?? 0), h("span", {}, label));
+  const events = metric.events || [];
+  return h("section", { class: "card section shots-card" },
+    h("h2", {}, "Schüsse in Bewegung"),
+    h("div", { class: "shots-hero" },
+      h("div", { class: `big-stat ${tone}` }, h("b", {}, hasRatio ? fmtPct(metric.moving_ratio) : "–"),
+        h("span", {}, "der gemessenen eigenen Schüsse fielen in Bewegung")),
+      h("div", { class: "stat-grid" },
+        stat("Eigene Schüsse", metric.own_shots), stat("Gemessen", metric.measured), stat("In Bewegung", metric.moving),
+        stat("Im Stillstand", metric.still), stat("Unklar", metric.unclear), stat("Nach Flick", metric.flicks))),
+    SHOTS_STATUS[metric.status] ? h("div", { class: "notice", style: "margin-top:14px" }, SHOTS_STATUS[metric.status]) : null,
+    metric.calibrated
+      ? h("p", { class: "small", style: "margin-top:12px" }, h("span", { class: "chip good" }, "kalibriert"), " Schwellen stammen aus deinen Range-Clips.")
+      : h("div", { class: "notice", style: "margin-top:14px" },
+        "Noch nicht kalibriert – die Zahlen sind nur grob. Nimm vier kurze Range-Clips auf (stehend, laufend, Counter-Strafe, Flick) und führe ",
+        h("code", {}, "python -m coach calibrate"), " aus. Anleitung im README."),
+    h("p", { class: "muted small", style: "margin-top:12px" },
+      "Eigene Schüsse werden am Rückstoß und an der Munitionsanzeige erkannt, Gegner- und Utility-Geräusche fallen raus. ",
+      "Gemessen wird die Körperbewegung in den 0,2 s vor dem Schuss – Mausbewegung (Flicks, Tracking) zählt nicht als Fehler."),
+    events.length
+      ? h("details", { class: "motion-events" },
+        h("summary", {}, `Alle eigenen Schüsse (${events.length})`),
+        h("div", { class: "row" }, events.map((e) => {
+          const [label, cls] = SHOT_MOVEMENT[e.movement] || SHOT_MOVEMENT.unclear;
+          return h("button", { class: `btn btn-ghost shot-btn ${cls}`, type: "button", title: "1 s vor dem Schuss abspielen",
+            onclick: () => seek(Math.max(0, e.time - 1)) }, `${fmtTime(e.time)} · ${label}${e.flick ? " · Flick" : ""}`);
+        })))
+      : null);
+}
+
 function renderReport(job, res) {
   const rep = res.report || {};
   const local = res.backend === "local";
+  const shots = res.metrics?.shots;
+  const showFindings = !local || Boolean(shots);
   const ov = res.overview || {};
   const tone = res.tone || job.tone;
   const moments = res.moments || [];
@@ -339,11 +385,11 @@ function renderReport(job, res) {
       bar(c.score), h("div", { class: "verdict" }, c.verdict))))) : null;
 
   // Stärken / Schwächen
-  const good = !local && rep.strengths?.length ? h("div", { class: "card col-good" }, h("h2", {}, "Was du gut machst"),
+  const good = showFindings && rep.strengths?.length ? h("div", { class: "card col-good" }, h("h2", {}, "Was du gut machst"),
     (rep.strengths || []).map((s) => h("div", { class: "finding" }, h("h4", {}, s.title), h("div", { class: "small" }, s.detail),
       h("div", { class: "row", style: "margin-top:8px" }, evidence(s.evidence_moments))))) : null;
   const badTitle = tone === "direkt" ? "Was du kacke machst" : "Woran du arbeiten musst";
-  const bad = !local && rep.weaknesses?.length ? h("div", { class: "card col-bad" }, h("h2", {}, badTitle),
+  const bad = showFindings && rep.weaknesses?.length ? h("div", { class: "card col-bad" }, h("h2", {}, badTitle),
     (rep.weaknesses || []).map((w) => h("div", { class: "finding" },
       h("h4", {}, h("span", { class: "prio" }, `#${w.priority}`), w.title, h("span", { class: "chip" }, CATEGORY[w.category] || w.category)),
       h("div", { class: "small" }, w.detail),
@@ -352,7 +398,7 @@ function renderReport(job, res) {
       h("div", { class: "row", style: "margin-top:8px" }, evidence(w.evidence_moments))))) : null;
 
   // Fokus
-  const focus = !local && rep.next_match_focus?.length ? h("section", { class: "section" }, h("h2", {}, "Fokus fürs nächste Match"),
+  const focus = showFindings && rep.next_match_focus?.length ? h("section", { class: "section" }, h("h2", {}, "Fokus fürs nächste Match"),
     h("div", { class: "focus-list" }, rep.next_match_focus.map((f, i) => h("div", { class: "focus-item" }, h("span", {}, `${i + 1}`), f)))) : null;
 
   // Video + Timeline
@@ -371,9 +417,18 @@ function renderReport(job, res) {
     class: "marker", title: `#${m.index} ${local ? "" : m.analysis?.title || ""} (${fmtTime(m.start)})`,
     style: `left:${(m.start / duration) * 100}%; width:${Math.max(0.6, ((m.end - m.start) / duration) * 100)}%; background:${markerColor(m)}`,
     onclick: () => { seek(m.start); },
+  })), (shots?.events || []).map((e) => h("div", {
+    class: `tick ${(SHOT_MOVEMENT[e.movement] || SHOT_MOVEMENT.unclear)[1]}`,
+    title: `${fmtTime(e.time)} · Schuss ${(SHOT_MOVEMENT[e.movement] || SHOT_MOVEMENT.unclear)[0]}`,
+    style: `left:${(e.time / duration) * 100}%`,
+    onclick: () => seek(Math.max(0, e.time - 1)),
   })));
   const videoCard = h("section", { class: "card section video-card" }, h("h2", {}, "Video & Timeline"), video, timeline,
-    local
+    local && shots
+      ? h("div", { class: "legend" }, h("span", {}, h("i", { style: "background:#6b7280" }), "Schlüsselmoment"),
+        h("span", {}, h("i", { style: "background:var(--red)" }), "Schuss in Bewegung"),
+        h("span", {}, h("i", { style: "background:var(--teal)" }), "Schuss im Stillstand"))
+      : local
       ? (moments.some((m) => m.model_match)
         ? h("div", { class: "legend" }, h("span", {}, h("i", { style: "background:var(--teal)" }), "Mit Referenz"),
           h("span", {}, h("i", { style: "background:#6b7280" }), "Schlüsselmoment"))
@@ -387,7 +442,7 @@ function renderReport(job, res) {
   const momentCards = moments.map((m) => renderMoment(m, frameUrl, seek, local));
 
   // Trainingsplan
-  const drills = !local && rep.training_plan?.length ? h("section", { class: "card section" }, h("h2", {}, "Trainingsplan"),
+  const drills = showFindings && rep.training_plan?.length ? h("section", { class: "card section" }, h("h2", {}, "Trainingsplan"),
     h("div", { class: "drills" }, (rep.training_plan || []).map((d) => h("div", { class: "drill" },
       h("h3", {}, d.name),
       h("div", { class: "drill-meta" }, h("span", { class: "chip" }, d.where), h("span", { class: "chip" }, `${d.duration_min} min`),
@@ -402,7 +457,9 @@ function renderReport(job, res) {
     + ` · ${res.model || res.backend} · Dauer ${Math.round(res.elapsed_s || 0)} s`);
 
   const findings = good && bad ? h("section", { class: "grid-2 section" }, good, bad) : good || bad;
-  $("#main").replaceChildren(...[hero, cats, findings, focus, videoCard, renderShotMotion(res.metrics?.shot_motion, seek),
+  const shotCard = renderShots(shots, seek);
+  $("#main").replaceChildren(...[hero, shotCard, cats, findings, focus, videoCard,
+    shotCard ? null : renderShotMotion(res.metrics?.shot_motion, seek),
     h("section", { class: "section" }, h("h2", {}, "Schlüsselmomente"),
       res.reference_error ? h("p", { class: "notice" }, res.reference_error) : null,
       momentCards), drills, progressNote, usage].filter(Boolean));

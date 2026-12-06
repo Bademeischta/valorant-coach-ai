@@ -54,19 +54,56 @@ def cmd_analyze(args: argparse.Namespace) -> None:
 
 
 def cmd_measure_motion(args: argparse.Namespace) -> None:
-    from coach.video.audio import analyze_audio_engagements
-    from coach.video.metrics import shot_motion_metrics
+    from coach.video.audio import analyze_audio
+    from coach.video.metrics import shot_metrics
     from coach.video.probe import VideoError, probe_video
+    from coach.video.shots import load_thresholds
 
+    settings = get_settings()
+    thresholds, calibrated = load_thresholds(settings.calibration_path)
     results = []
     for path in args.videos:
         try:
             info = probe_video(path)
-            _, onsets = analyze_audio_engagements(path) if info.has_audio else ([], [])
-            results.append({"video": str(path), "shot_motion": shot_motion_metrics(info, onsets)})
+            candidates = analyze_audio(path).shot_candidates(settings.max_shot_candidates) if info.has_audio else []
+            metrics = shot_metrics(info, candidates, settings, thresholds, calibrated)
         except VideoError as e:
             raise SystemExit(f"Messung fehlgeschlagen: {e}") from e
+        if not args.events:
+            metrics.pop("events")
+        results.append({"video": str(path), "shots": metrics})
     print(json.dumps(results, ensure_ascii=False, indent=2))
+
+
+def cmd_calibrate(args: argparse.Namespace) -> None:
+    from coach.calibration import CalibrationError, calibrate, format_report, save_calibration
+    from coach.video.probe import VideoError
+
+    settings = get_settings()
+    clips = {
+        "still": args.still or [], "moving": args.moving or [],
+        "counter_strafe": args.counter_strafe or [], "flick": args.flick or [],
+    }
+    try:
+        result = calibrate({k: v for k, v in clips.items() if v}, settings)
+    except (CalibrationError, VideoError) as e:
+        raise SystemExit(f"Kalibrierung fehlgeschlagen: {e}") from e
+    output = args.output or settings.calibration_path
+    save_calibration(result, output)
+    print(format_report(result))
+    print(f"\nGespeichert: {output}  (wird bei jeder lokalen Analyse automatisch verwendet)")
+
+
+def cmd_hud_check(args: argparse.Namespace) -> None:
+    from coach.calibration import hud_check
+    from coach.video.probe import VideoError
+
+    try:
+        out = hud_check(args.video, args.time, get_settings(), args.out)
+    except VideoError as e:
+        raise SystemExit(f"HUD-Check fehlgeschlagen: {e}") from e
+    print(f"Bild mit den Analysebereichen gespeichert: {out}")
+    print("Passen Waffen- und Munitionskasten nicht, setze COACH_WEAPON_ROI / COACH_AMMO_ROI in der .env.")
 
 
 def cmd_train(args: argparse.Namespace) -> None:
@@ -117,9 +154,24 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--reload", action="store_true")
     s.set_defaults(func=cmd_serve)
 
-    m = sub.add_parser("measure-motion", help="Bildbewegung vor akustischen Schusskandidaten messen")
+    m = sub.add_parser("measure-motion", help="Schüsse in Bewegung messen (eigene und Pro-POVs)")
     m.add_argument("videos", type=Path, nargs="+", help="Fertige POV-Aufnahmen")
+    m.add_argument("--events", action="store_true", help="Jeden einzelnen Schuss mit ausgeben")
     m.set_defaults(func=cmd_measure_motion)
+
+    c = sub.add_parser("calibrate", help="Schussanalyse mit eigenen Range-Clips kalibrieren")
+    c.add_argument("--still", type=Path, nargs="+", help="Clips: stehend geschossen")
+    c.add_argument("--moving", type=Path, nargs="+", help="Clips: im Laufen geschossen")
+    c.add_argument("--counter-strafe", type=Path, nargs="+", help="Clips: gelaufen, gestoppt, geschossen")
+    c.add_argument("--flick", type=Path, nargs="+", help="Clips: stehend, Flick, dann geschossen")
+    c.add_argument("--output", type=Path, help="Zieldatei (Standard: data/calibration.json)")
+    c.set_defaults(func=cmd_calibrate)
+
+    hc = sub.add_parser("hud-check", help="Bild mit den verwendeten HUD-Bereichen erzeugen")
+    hc.add_argument("video", type=Path)
+    hc.add_argument("--time", type=float, default=10.0, help="Zeitpunkt in Sekunden")
+    hc.add_argument("--out", type=Path, default=Path("hud-check.jpg"))
+    hc.set_defaults(func=cmd_hud_check)
 
     t = sub.add_parser("train", help="Experimentelle Szenenreferenzen aus annotierten VODs erstellen")
     t.add_argument("manifest", type=Path, help="JSON-Datei mit Trainingsszenen")

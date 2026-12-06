@@ -17,7 +17,7 @@ from coach.llm.backend import LLMBackend, LLMError, LLMRequest, Usage, make_back
 from coach.local_coaching import find_reference, summarize
 from coach.local_model import LocalModel, sample_times
 from coach.pro_library import ProLibrary
-from coach.video.audio import analyze_audio_engagements
+from coach.video.audio import analyze_audio
 from coach.video.frames import (
     contact_sheet,
     encode_jpeg,
@@ -29,9 +29,10 @@ from coach.video.frames import (
     resize_width,
 )
 from coach.video.hud import find_killfeed_events
-from coach.video.metrics import shot_motion_metrics
+from coach.video.metrics import shot_metrics
 from coach.video.moments import Moment, build_moments
 from coach.video.probe import VideoInfo, probe_video
+from coach.video.shots import load_thresholds
 
 log = logging.getLogger(__name__)
 
@@ -76,22 +77,25 @@ class Analyzer:
         s = self.settings
         progress(0.04, "Suche Gefechte über Schussgeräusche und Killfeed …")
         with ThreadPoolExecutor(max_workers=2) as pool:
-            audio_f = pool.submit(analyze_audio_engagements, info.path) if info.has_audio else None
+            audio_f = pool.submit(analyze_audio, info.path) if info.has_audio else None
             kf_f = pool.submit(
                 find_killfeed_events, info.path, s.killfeed_roi, s.killfeed_ref_roi, s.killfeed_fps,
                 (info.width, info.height), info.duration,
                 lambda f: progress(0.04 + 0.21 * f, f"Scanne Video nach Gefechten … {int(f * 100)} %"),
             )
-            audio, onset_times = audio_f.result() if audio_f else ([], [])
+            audio = audio_f.result() if audio_f else None
             kills = kf_f.result()
-        log.info("Signale: %d Audio-Cluster, %d Killfeed-Ereignisse", len(audio), len(kills))
+        clusters = audio.clusters if audio else []
+        candidates = audio.shot_candidates(s.max_shot_candidates) if audio else []
+        log.info("Signale: %d Audio-Cluster, %d Schusskandidaten, %d Killfeed-Ereignisse",
+                 len(clusters), len(candidates), len(kills))
         moments = build_moments(
-            info.duration, audio, kills,
+            info.duration, clusters, kills,
             max_moments=max_moments or s.max_moments,
             min_moments=s.min_moments,
             max_len=s.max_moment_seconds,
         )
-        return moments, onset_times
+        return moments, candidates
 
     # ---------------------------------------------------------------- Überblick
     def _overview(self, info: VideoInfo, hints: dict, usage: Usage) -> dict:
@@ -275,11 +279,12 @@ class Analyzer:
         if info.duration < 2:
             raise AnalysisError("Das Video ist zu kurz für eine Analyse.")
 
-        moments, onset_times = self._detect_signals(info, progress)
-        shot_motion = None
+        moments, candidates = self._detect_signals(info, progress)
+        shots = None
         if self.backend is None:
-            progress(0.26, "Messe Bildbewegung vor akustischen Schusskandidaten …")
-            shot_motion = shot_motion_metrics(info, onset_times)
+            progress(0.26, f"Prüfe {len(candidates)} Schusskandidaten: eigener Schuss? In Bewegung? …")
+            thresholds, calibrated = load_thresholds(self.settings.calibration_path)
+            shots = shot_metrics(info, candidates, self.settings, thresholds, calibrated)
         else:
             progress(0.26, f"{len(moments)} Schlüsselmomente gefunden. Erstelle Match-Überblick …")
 
@@ -319,8 +324,8 @@ class Analyzer:
             raise AnalysisError(first_error or "Es konnte kein Moment analysiert werden.")
 
         progress(0.9, "Erstelle Report …")
-        if shot_motion is not None:
-            report = summarize(shot_motion).model_dump()
+        if shots is not None:
+            report = summarize(shots, results).model_dump()
         else:
             try:
                 report = self._report(overview, results, hints, tone, history or [], usage)
@@ -343,8 +348,8 @@ class Analyzer:
             "usage": usage.to_dict(self.settings),
             "elapsed_s": round(time.time() - started, 1),
         }
-        if shot_motion is not None:
-            result["metrics"] = {"shot_motion": shot_motion}
+        if shots is not None:
+            result["metrics"] = {"shots": shots}
         if reference_error is not None:
             result["reference_error"] = reference_error
         (out_dir / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")

@@ -60,6 +60,16 @@ class Settings(BaseSettings):
     killfeed_roi: Annotated[ROI, NoDecode] = (0.72, 0.07, 0.995, 0.32)
     killfeed_ref_roi: Annotated[ROI, NoDecode] = (0.45, 0.07, 0.70, 0.32)
     minimap_roi: Annotated[ROI, NoDecode] = (0.01, 0.02, 0.235, 0.42)
+    # Waffenmodell (Rückstoß, Mündungsfeuer, Wippen beim Laufen) und Munitionsanzeige.
+    # Mit `python -m coach hud-check video.mp4` lässt sich prüfen, ob die Kästen passen.
+    weapon_roi: Annotated[ROI, NoDecode] = (0.58, 0.55, 0.98, 0.90)
+    ammo_roi: Annotated[ROI, NoDecode] = (0.58, 0.90, 0.76, 0.99)
+
+    # --- Schussanalyse ---------------------------------------------------
+    # Horizontales Sichtfeld der Aufnahme. Valorant nutzt bei 16:9 fest 103°.
+    hfov_deg: float = 103.0
+    # Obergrenze für akustische Schusskandidaten pro Video (die stärksten werden behalten)
+    max_shot_candidates: int = 3000
 
     # --- Upload ---------------------------------------------------------
     max_upload_mb: int = 8192
@@ -69,7 +79,7 @@ class Settings(BaseSettings):
     pro_refs_for_report: int = 6
     include_history: bool = True
 
-    @field_validator("killfeed_roi", "killfeed_ref_roi", "minimap_roi", mode="before")
+    @field_validator("killfeed_roi", "killfeed_ref_roi", "minimap_roi", "weapon_roi", "ammo_roi", mode="before")
     @classmethod
     def _roi(cls, v: object) -> ROI:
         return _parse_roi(v)
@@ -82,6 +92,10 @@ class Settings(BaseSettings):
     @property
     def local_model_path(self) -> Path:
         return self.model_path or self.data_dir / "valorant-model.json"
+
+    @property
+    def calibration_path(self) -> Path:
+        return self.data_dir / "calibration.json"
 
     @property
     def jobs_dir(self) -> Path:

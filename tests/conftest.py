@@ -38,3 +38,32 @@ def synth_video(tmp_path_factory) -> Path:
 @pytest.fixture
 def settings(tmp_path) -> Settings:
     return Settings(llm_backend="mock", data_dir=tmp_path / "data", llm_concurrency=2, _env_file=None)
+
+
+@pytest.fixture(scope="session")
+def pov_video(tmp_path_factory) -> Path:
+    """Gerenderte Ego-Perspektive mit bekannten Schüssen (siehe POV_SHOTS)."""
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("ffmpeg nicht installiert")
+    from tests import synth_pov as sp
+
+    s = POV_SHOTS
+    motion = sp.sequence(
+        (0.0, sp.still()),
+        (2.2, sp.strafe()),
+        (4.2, sp.flick_before(s["flick"])),
+        (5.4, sp.counter_strafe_before(s["counter_strafe"])),
+        (6.6, sp.still()),
+    )
+    own = s["still"] + s["moving"] + s["flick"] + s["counter_strafe"]
+    scenario = sp.Scenario(8.0, motion, own_shots=own, enemy_shots=s["enemy"])
+    return sp.render(scenario, tmp_path_factory.mktemp("pov") / "pov.mp4")
+
+
+POV_SHOTS = {
+    "still": [1.0, 1.6],
+    "moving": [3.0, 3.6],
+    "flick": [5.0],
+    "counter_strafe": [6.2],
+    "enemy": [7.2],
+}

@@ -128,17 +128,37 @@ def cluster_onsets(
     return clusters
 
 
-def analyze_audio_engagements(path: str | Path) -> tuple[list[AudioCluster], list[float]]:
-    """Liefert Gefechtsfenster und die erkannten Transienten innerhalb dieser Fenster."""
+@dataclass
+class AudioAnalysis:
+    clusters: list[AudioCluster]
+    cluster_onsets: list[float]   # Transienten innerhalb von Gefechtsfenstern
+    onsets: list[float]           # alle Transienten, auch einzelne Schüsse (Taps)
+    strengths: list[float]
+
+    def shot_candidates(self, limit: int) -> list[float]:
+        """Alle Transienten als Schusskandidaten; bei sehr vielen nur die stärksten."""
+        if len(self.onsets) <= limit:
+            return list(self.onsets)
+        keep = np.argsort(self.strengths)[-limit:]
+        return sorted(self.onsets[i] for i in keep)
+
+
+def analyze_audio(path: str | Path) -> AudioAnalysis:
     audio = load_audio(path)
     times, strengths = detect_onsets(audio)
     clusters = cluster_onsets(times, strengths)
-    candidates: list[float] = []
+    in_clusters: list[float] = []
     for cluster in clusters:
         start = times.searchsorted(cluster.start)
         end = times.searchsorted(cluster.end, side="right")
-        candidates.extend(times[start:end].tolist())
-    return clusters, candidates
+        in_clusters.extend(times[start:end].tolist())
+    return AudioAnalysis(clusters, in_clusters, times.tolist(), strengths.tolist())
+
+
+def analyze_audio_engagements(path: str | Path) -> tuple[list[AudioCluster], list[float]]:
+    """Liefert Gefechtsfenster und die erkannten Transienten innerhalb dieser Fenster."""
+    analysis = analyze_audio(path)
+    return analysis.clusters, analysis.cluster_onsets
 
 
 def find_audio_engagements(path: str | Path) -> list[AudioCluster]:

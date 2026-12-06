@@ -2,32 +2,57 @@
 
 from __future__ import annotations
 
-from collections import Counter
-
+from coach.config import Settings
 from coach.video.probe import VideoInfo
-from coach.video.shot_motion import measure_shot_motion
+from coach.video.shots import Thresholds, analyze_shots
+
+MAX_EVENTS = 500
 
 
-def shot_motion_metrics(info: VideoInfo, onset_times: list[float]) -> dict:
-    events = measure_shot_motion(info, onset_times) if onset_times else []
-    counts = Counter(event["state"] for event in events)
-    measured = counts["high"] + counts["low"]
+def shot_metrics(
+    info: VideoInfo,
+    candidates: list[float],
+    settings: Settings,
+    thresholds: Thresholds | None = None,
+    calibrated: bool = False,
+) -> dict:
+    """Schüsse in Bewegung: nur eigene Schüsse, Bewegung kurz davor, Flicks getrennt gezählt."""
+    thr = thresholds or Thresholds()
+    events = []
+    if info.has_audio and candidates:
+        events = analyze_shots(
+            info, candidates,
+            weapon_roi=settings.weapon_roi, ammo_roi=settings.ammo_roi,
+            minimap_roi=settings.minimap_roi, killfeed_roi=settings.killfeed_roi,
+            hfov_deg=settings.hfov_deg, thresholds=thr,
+        )
+    own = [e for e in events if e["own"]]
+    known = [e for e in own if e["movement"] != "unclear"]
+    moving = sum(1 for e in known if e["movement"] == "moving")
     if not info.has_audio:
         status = "no_audio"
     elif not events:
         status = "no_candidates"
-    elif not measured:
+    elif not own:
+        status = "no_own_shots"
+    elif not known:
         status = "unmeasurable"
     else:
         status = "ok"
     return {
-        "version": 1,
+        "version": 2,
         "status": status,
+        "calibrated": calibrated,
+        "thresholds": thr.to_dict(),
         "candidates": len(events),
-        "measured": measured,
-        "high": counts["high"],
-        "low": counts["low"],
-        "unknown": counts["unknown"],
-        "high_ratio": counts["high"] / measured if measured else None,
-        "events": events,
+        "own_shots": len(own),
+        "other_sounds": sum(1 for e in events if e["own"] is False),
+        "unverified": sum(1 for e in events if e["own"] is None),
+        "measured": len(known),
+        "moving": moving,
+        "still": len(known) - moving,
+        "unclear": len(own) - len(known),
+        "moving_ratio": moving / len(known) if known else None,
+        "flicks": sum(1 for e in own if e["flick"]),
+        "events": own[:MAX_EVENTS],
     }

@@ -48,6 +48,51 @@ def _shot_motion_lines(metric: dict) -> list[str]:
     return [*lines, ""]
 
 
+SHOT_MOVEMENT = {"moving": "in Bewegung", "still": "im Stillstand", "unclear": "unklar"}
+SHOTS_STATUS = {
+    "no_audio": "Das Video enthält keine Tonspur.",
+    "no_candidates": "In der Tonspur wurden keine Schussgeräusche gefunden.",
+    "no_own_shots": "Kein eigener Schuss erkennbar – Waffen-/Munitionsbereich mit `python -m coach hud-check` prüfen.",
+    "unmeasurable": "Bei keinem eigenen Schuss ließ sich die Bewegung davor sicher messen.",
+}
+
+
+def _pct(value: float) -> str:
+    return f"{100 * value:.1f}".replace(".", ",").removesuffix(",0") + " %"
+
+
+def _shots_lines(metric: dict) -> list[str]:
+    lines = [
+        "",
+        "## Schüsse in Bewegung",
+        "",
+        "Eigene Schüsse werden am Rückstoß und an der Munitionsanzeige erkannt. Für jeden Schuss wird die "
+        "Bewegung kurz davor gemessen: Kameradrehung (Maus) zählt nicht, nur Körperbewegung (Laufen, Gehen, Springen).",
+        "",
+    ]
+    if status := SHOTS_STATUS.get(metric["status"]):
+        lines += [status, ""]
+    lines.append(
+        f"- {metric['own_shots']} eigene Schüsse von {metric['candidates']} Schussgeräuschen"
+        f" · {metric['measured']} gemessen · {metric['unclear']} unklar"
+    )
+    if metric["measured"]:
+        lines.append(f"- {metric['moving']} in Bewegung, {metric['still']} im Stillstand"
+                     f" → **{_pct(metric['moving_ratio'])} in Bewegung**")
+    if metric.get("flicks"):
+        lines.append(f"- {metric['flicks']} {'Schuss' if metric['flicks'] == 1 else 'Schüsse'} direkt nach einem Flick")
+    lines.append("- Schwellen kalibriert" if metric.get("calibrated")
+                 else "- Schwellen nicht kalibriert (`python -m coach calibrate`)")
+    if events := metric.get("events"):
+        lines += ["", "### Eigene Schüsse", ""]
+        lines += [
+            f"- {fmt_time(e['time'])} · {SHOT_MOVEMENT.get(e['movement'], 'unklar')}"
+            + (" · nach Flick" if e.get("flick") else "")
+            for e in events
+        ]
+    return [*lines, ""]
+
+
 def _reference_lines(match: dict, annotation: dict) -> list[str]:
     description = annotation.get("what_happened", "").removeprefix("Ähnliche Trainingsszene: ")
     lines = ["**Ähnliche Trainingsszene**", "", f"Quelle {match['source']}", "", annotation["title"], "", description, ""]
@@ -68,9 +113,10 @@ def to_markdown(result: dict, tone: str | None = None) -> str:
     local = result.get("backend") == "local"
     rep = result.get("report", {})
     summary = rep.get("summary", "")
-    if local:
-        # Older local reports aggregate copied reference annotations. Keep the
-        # original summary and render those annotations with their source.
+    metrics = result.get("metrics") or {}
+    if local and "shots" not in metrics:
+        # Ältere lokale Reports enthalten kopierte Referenz-Annotationen als Stärken/Schwächen.
+        # Die zeigen wir nicht als Aussage über den Spieler, nur die Zusammenfassung.
         rep = {}
     weak_title = "Was du kacke machst" if tone == "direkt" else "Woran du arbeiten musst"
 
@@ -132,7 +178,9 @@ def to_markdown(result: dict, tone: str | None = None) -> str:
     if rep.get("progress_note"):
         lines += ["", "## Fortschritt", "", rep["progress_note"]]
 
-    if metric := (result.get("metrics") or {}).get("shot_motion"):
+    if metric := metrics.get("shots"):
+        lines.extend(_shots_lines(metric))
+    elif metric := metrics.get("shot_motion"):  # Reports aus der Vorgängerversion
         lines.extend(_shot_motion_lines(metric))
 
     lines += ["", "## Schlüsselmomente", ""]
