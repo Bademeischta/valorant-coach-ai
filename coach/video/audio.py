@@ -128,7 +128,19 @@ def cluster_onsets(
     return clusters
 
 
-def find_audio_engagements(path: str | Path) -> list[AudioCluster]:
+def analyze_audio_engagements(path: str | Path) -> tuple[list[AudioCluster], list[float]]:
+    """Liefert Gefechtsfenster und die erkannten Transienten innerhalb dieser Fenster."""
     audio = load_audio(path)
     times, strengths = detect_onsets(audio)
-    return cluster_onsets(times, strengths)
+    clusters = cluster_onsets(times, strengths)
+    candidates: list[float] = []
+    for cluster in clusters:
+        start = times.searchsorted(cluster.start)
+        end = times.searchsorted(cluster.end, side="right")
+        candidates.extend(times[start:end].tolist())
+    return clusters, candidates
+
+
+def find_audio_engagements(path: str | Path) -> list[AudioCluster]:
+    clusters, _ = analyze_audio_engagements(path)
+    return clusters

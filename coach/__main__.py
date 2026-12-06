@@ -53,6 +53,22 @@ def cmd_analyze(args: argparse.Namespace) -> None:
     print(f"Report: {md_path}\nDaten:  {out / 'result.json'}")
 
 
+def cmd_measure_motion(args: argparse.Namespace) -> None:
+    from coach.video.audio import analyze_audio_engagements
+    from coach.video.metrics import shot_motion_metrics
+    from coach.video.probe import VideoError, probe_video
+
+    results = []
+    for path in args.videos:
+        try:
+            info = probe_video(path)
+            _, onsets = analyze_audio_engagements(path) if info.has_audio else ([], [])
+            results.append({"video": str(path), "shot_motion": shot_motion_metrics(info, onsets)})
+        except VideoError as e:
+            raise SystemExit(f"Messung fehlgeschlagen: {e}") from e
+    print(json.dumps(results, ensure_ascii=False, indent=2))
+
+
 def cmd_train(args: argparse.Namespace) -> None:
     from coach.local_model import train_model
     from coach.video.probe import VideoError
@@ -101,7 +117,11 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--reload", action="store_true")
     s.set_defaults(func=cmd_serve)
 
-    t = sub.add_parser("train", help="Lokales Modell aus annotierten VOD-Szenen trainieren")
+    m = sub.add_parser("measure-motion", help="Bildbewegung vor akustischen Schusskandidaten messen")
+    m.add_argument("videos", type=Path, nargs="+", help="Fertige POV-Aufnahmen")
+    m.set_defaults(func=cmd_measure_motion)
+
+    t = sub.add_parser("train", help="Experimentelle Szenenreferenzen aus annotierten VODs erstellen")
     t.add_argument("manifest", type=Path, help="JSON-Datei mit Trainingsszenen")
     t.add_argument("--output", type=Path, help="Modellpfad (Standard: data/valorant-model.json)")
     t.set_defaults(func=cmd_train)

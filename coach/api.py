@@ -71,10 +71,6 @@ def create_app(settings: Settings | None = None, analyzer_factory=None) -> FastA
             raise HTTPException(404, "Analyse nicht gefunden.")
         return job
 
-    def require_model() -> None:
-        if settings.llm_backend == "local" and not settings.local_model_path.is_file():
-            raise HTTPException(503, "Das lokale Modell fehlt. Trainiere es zuerst mit `python -m coach train manifest.json`.")
-
     # ------------------------------------------------------------------- UI
     @app.get("/", include_in_schema=False)
     def index() -> FileResponse:
@@ -104,7 +100,6 @@ def create_app(settings: Settings | None = None, analyzer_factory=None) -> FastA
         tone: str = Form("direkt"),
         notes: str = Form(""),
     ) -> dict:
-        require_model()
         hints = {"map": map.strip()[:40], "agent": agent.strip()[:40], "rank": rank.strip()[:40],
                  "notes": notes.strip()[:500]}
         job = store.create(
@@ -136,7 +131,6 @@ def create_app(settings: Settings | None = None, analyzer_factory=None) -> FastA
             raise HTTPException(409, "Analyse läuft bereits.")
         if store.video_path(job_id) is None:
             raise HTTPException(410, "Das Video ist nicht mehr vorhanden.")
-        require_model()
         runner.submit(job_id)
         return store.get(job_id)
 

@@ -25,6 +25,12 @@ const OUTCOME = {
 };
 const SIDE = { attack: "Angriff", defense: "Verteidigung", unknown: "Seite ?" };
 const SEVERITY = { high: ["hoch", "bad"], medium: ["mittel", "warn"], low: ["gering", ""] };
+const SHOT_MOTION_STATE = { high: "starke Bildbewegung", low: "geringe Bildbewegung", unknown: "unklar" };
+const SHOT_MOTION_STATUS = {
+  no_audio: "Das Video enthält keine Tonspur.",
+  no_candidates: "In der Tonspur wurden keine Schusskandidaten gefunden.",
+  unmeasurable: "Für die Schusskandidaten war keine Bildmessung möglich.",
+};
 
 const state = { config: null, poll: null, currentJob: null };
 
@@ -137,7 +143,6 @@ function optionList(values, placeholder) {
 function showNew() {
   const cfg = state.config || { maps: [], agents: [], ranks: [], extensions: [] };
   const demo = cfg.backend === "mock";
-  const modelMissing = cfg.backend === "local" && !cfg.has_model;
   let file = null;
   const fileInput = h("input", { type: "file", accept: cfg.extensions.join(",") + ",video/*", hidden: true });
   const fileName = h("div", { class: "file-name" });
@@ -145,7 +150,7 @@ function showNew() {
     h("div", { class: "big" }, "Gameplay-Video hierher ziehen"),
     h("div", { class: "muted small" }, "oder klicken zum Auswählen · " + cfg.extensions.join(" ")),
     fileName);
-  const setFile = (f) => { file = f; fileName.textContent = f ? `${f.name} (${(f.size / 1e6).toFixed(0)} MB)` : ""; submit.disabled = !f || modelMissing; };
+  const setFile = (f) => { file = f; fileName.textContent = f ? `${f.name} (${(f.size / 1e6).toFixed(0)} MB)` : ""; submit.disabled = !f; };
   fileInput.addEventListener("change", () => setFile(fileInput.files[0]));
   drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("drag"); });
   drop.addEventListener("dragleave", () => drop.classList.remove("drag"));
@@ -160,10 +165,10 @@ function showNew() {
       h("div", { class: "field" }, h("label", {}, "Agent (optional)"), agentInput,
         h("datalist", { id: "agent-list" }, cfg.agents.map((a) => h("option", { value: a })))),
       demo ? h("div", { class: "field" }, h("label", {}, "Dein Rang (optional)"), h("select", { name: "rank" }, optionList(cfg.ranks, "keine Angabe"))) : null,
-      h("div", { class: "field" }, h("label", {}, "Ton"),
+      demo ? h("div", { class: "field" }, h("label", {}, "Ton"),
         h("div", { class: "segmented" },
           h("label", {}, h("input", { type: "radio", name: "tone", value: "direkt", checked: true }), h("span", {}, "Brutal ehrlich")),
-          h("label", {}, h("input", { type: "radio", name: "tone", value: "konstruktiv" }), h("span", {}, "Konstruktiv")))),
+          h("label", {}, h("input", { type: "radio", name: "tone", value: "konstruktiv" }), h("span", {}, "Konstruktiv")))) : null,
       demo ? h("div", { class: "field full" }, h("label", {}, "Worauf soll der Coach achten? (optional)"),
         h("textarea", { name: "notes", placeholder: "z.B. Ich verliere ständig Eröffnungsduelle auf Angriff…" })) : null),
     h("div", { class: "row", style: "margin-top:18px" }));
@@ -174,7 +179,7 @@ function showNew() {
 
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
-    if (!file || modelMissing) return;
+    if (!file) return;
     const fd = new FormData(form);
     fd.append("file", file);
     submit.disabled = true; prog.style.display = ""; status.textContent = "Lade hoch …";
@@ -191,11 +196,8 @@ function showNew() {
   const how = h("div", { class: "card" },
     h("h2", {}, "Dein VOD-Review"),
     h("p", {}, "Lade ein ganzes Match, einen Clip oder die Videoaufnahme eines im Spiel abgespielten Replays hoch."),
-    h("p", {}, "Der Coach sucht Schlüsselszenen und vergleicht sie lokal mit von Menschen annotierten Spielszenen. Der Report zeigt passende Referenzen und markiert Szenen mit zu geringer Ähnlichkeit."),
-    demo ? h("div", { class: "notice", style: "margin-top:16px" }, "Demo-Modus aktiv. Die Bewertungen sind Platzhalter.") : null,
-    modelMissing ? h("div", { class: "notice", style: "margin-top:16px" },
-      "Trainiere vor dem ersten Upload ein Modell aus annotierten Spielszenen. ",
-      h("a", { href: "#/pro" }, "Zum Modelltraining")) : null);
+    h("p", {}, "Der lokale Report markiert Schlüsselszenen und schätzt die Bildbewegung kurz vor Schusskandidaten aus der Tonspur."),
+    demo ? h("div", { class: "notice", style: "margin-top:16px" }, "Demo-Modus aktiv. Die Bewertungen sind Platzhalter.") : null);
 
   $("#main").replaceChildren(h("div", { class: "upload-hero" }, form, how));
   refreshHistory();
@@ -267,6 +269,30 @@ function bar(score, max = 10) {
   return h("div", { class: "bar-track" }, h("div", { class: "bar-fill", style: `width:${(score / max) * 100}%; background:${scoreColor(score, max)}` }));
 }
 
+function renderShotMotion(metric, seek) {
+  if (!metric) return null;
+  const ratio = Number.isFinite(metric.high_ratio)
+    ? new Intl.NumberFormat("de-DE", { style: "percent", maximumFractionDigits: 1 }).format(metric.high_ratio)
+    : null;
+  const events = metric.events || [];
+  return h("section", { class: "card section" },
+    h("h2", {}, "Bildbewegung vor Schusskandidaten"),
+    h("p", { class: "muted small" }, "Die Zeitpunkte stammen aus der Tonspur. Auch andere laute Geräusche können als Kandidaten auftauchen. Optischer Fluss schätzt, wie stark sich das Bild kurz davor verändert. Kameraschwenks und Animationen können das Signal beeinflussen."),
+    SHOT_MOTION_STATUS[metric.status] ? h("p", {}, SHOT_MOTION_STATUS[metric.status]) : null,
+    h("p", {}, `${metric.measured} von ${metric.candidates} Schusskandidaten eindeutig eingestuft · ${metric.unknown} unklar`),
+    metric.measured > 0
+      ? h("p", {}, `${metric.high} mit starker und ${metric.low} mit geringer Bildbewegung`,
+        ratio ? ` · ${ratio} der eindeutig eingestuften Kandidaten mit starker Bildbewegung` : null)
+      : null,
+    events.length
+      ? h("details", { class: "motion-events" },
+        h("summary", {}, "Zeitpunkte im Video"),
+        h("div", { class: "row" }, events.map((e) => h("button", {
+          class: "btn btn-ghost", type: "button", onclick: () => seek(e.time),
+        }, `${fmtTime(e.time)} · ${SHOT_MOTION_STATE[e.state] || SHOT_MOTION_STATE.unknown}`))))
+      : null);
+}
+
 function renderReport(job, res) {
   const rep = res.report || {};
   const local = res.backend === "local";
@@ -307,19 +333,17 @@ function renderReport(job, res) {
         h("button", { class: "btn btn-ghost btn-danger", onclick: () => removeJob(job.id) }, "Löschen"))));
 
   // Kategorien
-  const cats = rep.category_scores?.length ? h("section", { class: "card section" }, h("h2", {}, "Kategorien"),
+  const cats = !local && rep.category_scores?.length ? h("section", { class: "card section" }, h("h2", {}, "Kategorien"),
     h("div", { class: "bars" }, (rep.category_scores || []).map((c) => h("div", { class: "bar-row" },
       h("div", { class: "bar-head" }, h("span", {}, CATEGORY[c.category] || c.category), h("span", { style: `color:${scoreColor(c.score)}` }, `${c.score}/10`)),
       bar(c.score), h("div", { class: "verdict" }, c.verdict))))) : null;
 
   // Stärken / Schwächen
-  const good = rep.strengths?.length ? h("div", { class: "card col-good" }, h("h2", {}, local ? "Mögliche Stärken" : "Was du gut machst"),
+  const good = !local && rep.strengths?.length ? h("div", { class: "card col-good" }, h("h2", {}, "Was du gut machst"),
     (rep.strengths || []).map((s) => h("div", { class: "finding" }, h("h4", {}, s.title), h("div", { class: "small" }, s.detail),
       h("div", { class: "row", style: "margin-top:8px" }, evidence(s.evidence_moments))))) : null;
-  const badTitle = local
-    ? (tone === "direkt" ? "Mögliche Fehler" : "Woran du arbeiten könntest")
-    : (tone === "direkt" ? "Was du kacke machst" : "Woran du arbeiten musst");
-  const bad = rep.weaknesses?.length ? h("div", { class: "card col-bad" }, h("h2", {}, badTitle),
+  const badTitle = tone === "direkt" ? "Was du kacke machst" : "Woran du arbeiten musst";
+  const bad = !local && rep.weaknesses?.length ? h("div", { class: "card col-bad" }, h("h2", {}, badTitle),
     (rep.weaknesses || []).map((w) => h("div", { class: "finding" },
       h("h4", {}, h("span", { class: "prio" }, `#${w.priority}`), w.title, h("span", { class: "chip" }, CATEGORY[w.category] || w.category)),
       h("div", { class: "small" }, w.detail),
@@ -328,7 +352,7 @@ function renderReport(job, res) {
       h("div", { class: "row", style: "margin-top:8px" }, evidence(w.evidence_moments))))) : null;
 
   // Fokus
-  const focus = (rep.next_match_focus || []).length ? h("section", { class: "section" }, h("h2", {}, "Fokus fürs nächste Match"),
+  const focus = !local && rep.next_match_focus?.length ? h("section", { class: "section" }, h("h2", {}, "Fokus fürs nächste Match"),
     h("div", { class: "focus-list" }, rep.next_match_focus.map((f, i) => h("div", { class: "focus-item" }, h("span", {}, `${i + 1}`), f)))) : null;
 
   // Video + Timeline
@@ -344,14 +368,16 @@ function renderReport(job, res) {
     return "#6b7280";
   };
   const timeline = h("div", { class: "timeline" }, moments.map((m) => h("div", {
-    class: "marker", title: `#${m.index} ${m.analysis?.title || ""} (${fmtTime(m.start)})`,
+    class: "marker", title: `#${m.index} ${local ? "" : m.analysis?.title || ""} (${fmtTime(m.start)})`,
     style: `left:${(m.start / duration) * 100}%; width:${Math.max(0.6, ((m.end - m.start) / duration) * 100)}%; background:${markerColor(m)}`,
     onclick: () => { seek(m.start); },
   })));
   const videoCard = h("section", { class: "card section video-card" }, h("h2", {}, "Video & Timeline"), video, timeline,
     local
-      ? h("div", { class: "legend" }, h("span", {}, h("i", { style: "background:var(--teal)" }), "Mit Referenz"),
-        h("span", {}, h("i", { style: "background:#6b7280" }), "Ohne Referenz"))
+      ? (moments.some((m) => m.model_match)
+        ? h("div", { class: "legend" }, h("span", {}, h("i", { style: "background:var(--teal)" }), "Mit Referenz"),
+          h("span", {}, h("i", { style: "background:#6b7280" }), "Schlüsselmoment"))
+        : null)
       : h("div", { class: "legend" }, h("span", {}, h("i", { style: "background:var(--teal)" }), "Kill/überlebt"),
         h("span", {}, h("i", { style: "background:var(--red)" }), "Tod"), h("span", {}, h("i", { style: "background:var(--amber)" }), "Kill, dann Tod"),
         h("span", {}, h("i", { style: "background:#6b7280" }), "Sonstiges")),
@@ -361,7 +387,7 @@ function renderReport(job, res) {
   const momentCards = moments.map((m) => renderMoment(m, frameUrl, seek, local));
 
   // Trainingsplan
-  const drills = rep.training_plan?.length ? h("section", { class: "card section" }, h("h2", {}, "Trainingsplan"),
+  const drills = !local && rep.training_plan?.length ? h("section", { class: "card section" }, h("h2", {}, "Trainingsplan"),
     h("div", { class: "drills" }, (rep.training_plan || []).map((d) => h("div", { class: "drill" },
       h("h3", {}, d.name),
       h("div", { class: "drill-meta" }, h("span", { class: "chip" }, d.where), h("span", { class: "chip" }, `${d.duration_min} min`),
@@ -376,59 +402,76 @@ function renderReport(job, res) {
     + ` · ${res.model || res.backend} · Dauer ${Math.round(res.elapsed_s || 0)} s`);
 
   const findings = good && bad ? h("section", { class: "grid-2 section" }, good, bad) : good || bad;
-  $("#main").replaceChildren(...[hero, cats, findings, focus, videoCard,
-    h("section", { class: "section" }, h("h2", {}, "Schlüsselmomente"), momentCards), drills, progressNote, usage].filter(Boolean));
+  $("#main").replaceChildren(...[hero, cats, findings, focus, videoCard, renderShotMotion(res.metrics?.shot_motion, seek),
+    h("section", { class: "section" }, h("h2", {}, "Schlüsselmomente"),
+      res.reference_error ? h("p", { class: "notice" }, res.reference_error) : null,
+      momentCards), drills, progressNote, usage].filter(Boolean));
   window.scrollTo(0, 0);
 }
 
 function renderMoment(m, frameUrl, seek, local) {
   const a = m.analysis;
   const frames = m.frames || [];
-  const keyIdx = a ? (a.key_frame_index || 1) - 1 : Math.floor(frames.length / 2);
+  const keyIdx = a && !local ? (a.key_frame_index || 1) - 1 : Math.floor(frames.length / 2);
   const key = frames[keyIdx] || frames[0];
   const keyImg = key ? h("img", { class: "keyframe", src: frameUrl(key.file), alt: "Schlüsselframe", loading: "lazy" }) : h("div");
   if (key) keyImg.addEventListener("click", () => openLightbox(keyImg.src, `Frame ${keyIdx + 1} · ${fmtTime(key.t)}`));
-  const strip = h("div", { class: "filmstrip" }, frames.map((f, i) => {
+  const strip = h("div", { class: "filmstrip", style: `--filmstrip-columns:${Math.max(1, Math.min(8, frames.length))}` }, frames.map((f, i) => {
     const img = h("img", { src: frameUrl(f.file), loading: "lazy", class: i === keyIdx ? "key" : "", alt: `Frame ${i + 1}`, title: `Frame ${i + 1} · ${fmtTime(f.t)}` });
     img.addEventListener("click", () => openLightbox(img.src, `Frame ${i + 1} · ${fmtTime(f.t)}`));
     return img;
   }));
   const left = h("div", {}, keyImg, strip);
   const head = h("div", { class: "moment-head" },
-    h("h3", {}, `#${m.index} · ${a ? a.title : local ? "Kein Vergleich" : "Nicht analysiert"}`),
+    h("h3", {}, local ? `#${m.index} · ${fmtTime(m.start)}–${fmtTime(m.end)}` : `#${m.index} · ${a ? a.title : "Nicht analysiert"}`),
     h("button", { class: "btn btn-ghost", onclick: () => seek(m.start) }, `▶ ${fmtTime(m.start)}`));
+  if (local) {
+    const ref = m.model_match?.reference || a;
+    return h("article", { class: "card moment", id: `moment-${m.index}` }, left,
+      h("div", {}, head, m.model_match && ref ? renderReference(m.model_match, ref) : null,
+        m.error ? h("p", { class: "muted small" }, m.error) : null));
+  }
   if (!a) {
     return h("article", { class: "card moment", id: `moment-${m.index}` }, left,
-      h("div", {}, head, h("div", { class: local ? "notice" : "notice error", style: "margin-top:10px" }, m.error || "Keine Analyse verfügbar")));
+      h("div", {}, head, h("div", { class: "notice error", style: "margin-top:10px" }, m.error || "Keine Analyse verfügbar")));
   }
   const [oText, oCls] = OUTCOME[a.outcome] || [a.outcome, ""];
   const chips = h("div", { class: "chips" },
     h("span", { class: "chip" }, `${fmtTime(m.start)}–${fmtTime(m.end)}`),
     h("span", { class: "chip" }, SITUATION[a.situation_type] || a.situation_type),
-    local ? null : h("span", { class: `chip ${oCls}` }, oText),
-    local ? null : h("span", { class: "chip" }, SIDE[a.side] || a.side),
+    h("span", { class: `chip ${oCls}` }, oText),
+    h("span", { class: "chip" }, SIDE[a.side] || a.side),
     a.pov_is_player === false ? h("span", { class: "chip warn" }, "Spectator-Ansicht") : null,
-    local ? null : h("span", { class: `chip ${a.confidence === "low" ? "warn" : ""}` }, `Konfidenz: ${a.confidence}`),
+    h("span", { class: `chip ${a.confidence === "low" ? "warn" : ""}` }, `Konfidenz: ${a.confidence}`),
     (a.tags || []).slice(0, 3).map((t) => h("span", { class: "chip" }, t)));
-  const ratings = h("div", { class: "ratings" }, (a.ratings || []).filter((r) => local ? r.comment : r.score).map((r) =>
+  const ratings = h("div", { class: "ratings" }, (a.ratings || []).filter((r) => r.score).map((r) =>
     h("div", { class: "rating", title: r.comment },
-      h("div", { class: "bar-head" }, h("span", {}, CATEGORY[r.category] || r.category), local ? null : h("b", {}, ` ${r.score}`)),
-      local ? h("div", { class: "muted small" }, r.comment) : bar(r.score))));
+      h("div", { class: "bar-head" }, h("span", {}, CATEGORY[r.category] || r.category), h("b", {}, ` ${r.score}`)), bar(r.score))));
   const list = h("ul", { class: "list" },
     (a.mistakes || []).map((mk) => {
       const [sev, cls] = SEVERITY[mk.severity] || [mk.severity, ""];
       return h("li", { class: "bad" }, h("span", { class: "ico" }, "✕"), h("div", {},
         h("span", { class: `chip ${cls}` }, sev), " ", mk.description,
-        !local && mk.frame_index ? h("span", { class: "muted small" }, ` (Frame ${mk.frame_index})`) : null,
+        mk.frame_index ? h("span", { class: "muted small" }, ` (Frame ${mk.frame_index})`) : null,
         h("div", { class: "fix small" }, `→ ${mk.fix}`)));
     }),
     (a.good_points || []).map((g) => h("li", { class: "good" }, h("span", { class: "ico" }, "✓"), h("div", {}, g))));
-  const source = m.model_match?.source;
   const right = h("div", {}, head, chips,
-    source ? h("p", { class: "muted small" }, "Ähnliche Trainingsszene aus ", source) : null,
     h("p", { class: "small" }, a.what_happened), ratings, list,
     a.pro_comparison ? h("div", { class: "pro-box" }, h("b", {}, "So spielt’s ein Pro: "), a.pro_comparison) : null);
   return h("article", { class: "card moment", id: `moment-${m.index}` }, left, right);
+}
+
+function renderReference(match, annotation) {
+  return h("section", { class: "pro-box", "aria-label": "Trainingsreferenz" },
+    h("h4", {}, "Ähnliche Trainingsszene"),
+    h("p", { class: "muted small" }, match.source),
+    h("p", {}, annotation.title),
+    h("p", {}, annotation.what_happened?.replace(/^Ähnliche Trainingsszene:\s*/, "")),
+    annotation.pro_comparison ? h("p", {}, h("b", {}, "Coaching-Notiz zur Referenz. "), annotation.pro_comparison) : null,
+    h("ul", {},
+      (annotation.good_points || []).map((point) => h("li", {}, point)),
+      (annotation.mistakes || []).map((mistake) => h("li", {}, mistake.description, mistake.fix ? ` · ${mistake.fix}` : ""))));
 }
 
 /* ---------------------------------------------------------------- Pro-Bibliothek */
@@ -438,11 +481,12 @@ async function showPro() {
     const refsBox = h("div", { class: "refs" });
     const library = h("section", { class: "section", hidden: true }, h("h2", {}, "Gespeicherte Pro-Referenzen"), refsBox);
     $("#main").replaceChildren(
-      h("div", { class: "card" }, h("h2", {}, "Modell trainieren"),
+      h("div", { class: "card" }, h("h2", {}, "Referenzmodell trainieren"),
+        h("p", {}, "Das optionale Modell ergänzt den Report um visuell ähnliche, annotierte Szenen."),
         h("p", {}, "Erfasse pro Trainingsszene den Clip, Start- und Endzeit, die Herkunft und eine menschliche Coaching-Annotation in einer JSON-Datei."),
         h("p", {}, "Führe den Trainingsbefehl im Projektordner aus und lade die Seite danach neu."),
         h("pre", {}, h("code", {}, "python -m coach train manifest.json")),
-        cfg.has_model ? null : h("div", { class: "notice" }, "Das Modell fehlt. Nach dem Training kannst du Gameplay hochladen.")),
+        cfg.has_model ? null : h("p", { class: "muted small" }, "Aktuell ist kein Referenzmodell eingerichtet.")),
       library);
     if (await loadRefs(refsBox)) library.hidden = false;
     return;
@@ -541,10 +585,9 @@ async function loadRefs(box) {
   try {
     state.config = await api("/api/config");
     const pill = $("#backend-pill");
-    if (state.config.backend === "local") $("#pro-tab").textContent = "Modelltraining";
+    if (state.config.backend === "local") $("#pro-tab").textContent = "Referenzmodell";
     if (state.config.backend === "mock") { pill.textContent = "Demo-Modus (ohne KI)"; pill.className = "pill warn"; }
-    else if (!state.config.has_model) { pill.textContent = "Modell fehlt"; pill.className = "pill warn"; }
-    else { pill.textContent = "Lokales Modell"; pill.className = "pill ok"; }
+    else { pill.textContent = "Lokale Analyse"; pill.className = "pill ok"; }
   } catch (err) {
     $("#backend-pill").textContent = "Server nicht erreichbar";
   }

@@ -1,8 +1,6 @@
 # Valorant Coach AI
 
-Lade eine Videoaufnahme eines Valorant-Matches, eines Clips oder eines im Client abgespielten Replays hoch. Der Coach sucht Schlüsselszenen und vergleicht sie lokal mit einem Modell aus annotierten Spielszenen. Der Report verlinkt Zeitstempel im Video, zeigt ähnliche Trainingsbeispiele und bündelt mögliche Stärken, Fehler und Korrekturen. Drills erscheinen, wenn die Annotationen passende Übungen enthalten.
-
-Das Modell lernt aus den Trainingsbeispielen. Es speichert Bild- und Bewegungsmerkmale und sucht bei der Analyse nahe Beispiele. Die Arbeit läuft auf der CPU. Videodaten und Annotationen bleiben auf dem Rechner.
+Lade eine fertige Videoaufnahme eines Valorant-Matches, eines Clips oder eines im Client abgespielten Replays hoch. Der Coach zeigt Schlüsselmomente und misst die Bildbewegung vor akustischen Schusskandidaten. Die Analyse läuft lokal auf der CPU. Videodaten und Annotationen bleiben auf dem Rechner.
 
 ## Schnellstart
 
@@ -12,19 +10,32 @@ Voraussetzungen sind **Python 3.10+** sowie **ffmpeg** und **ffprobe** im `PATH`
 python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-python -m coach train manifest.json
 python -m coach serve
 ```
 
-Öffne lokal `http://127.0.0.1:8000`. In Codex Cloud verwende beim App-Start `--port 8765`, da Port 8000 für die Plattform reserviert ist. Die Weboberfläche benötigt keinen separaten Build.
+Öffne lokal `http://127.0.0.1:8000`. Die Weboberfläche benötigt keinen separaten Build.
 
-Der Checkout enthält keine Esport-Aufnahmen und kein trainiertes Modell. Mit dem Demo-Modus kannst du die Oberfläche und die Videoverarbeitung ausprobieren. Die Bewertungen darin sind Platzhalter.
+Die lokalen Messwerte funktionieren direkt nach der Installation. Der separate Demo-Modus erzeugt Platzhalter für die Entwicklung der Oberfläche.
 
 ```bash
 COACH_LLM_BACKEND=mock python -m coach serve
 ```
 
-## Das Modell trainieren
+## Bildbewegung vor Schusskandidaten
+
+Die Tonspur liefert Zeitpunkte kurzer, gebündelter Geräusche. Ein optischer Bildvergleich schätzt anhand von Bildmerkmalen, wie stark sich die Szene in den unmittelbar vorhergehenden Frames verschiebt. Der Report zeigt, wie viele Kandidaten eine messbare Bildbewegung hatten und bei wie vielen diese hoch war. Fehlende Tonspur, zu wenige Bildmerkmale und uneindeutige Kandidaten erscheinen als fehlende Messwerte.
+
+Ein Kandidat kann auch von einem anderen Spieler, Utility oder der Tonmischung stammen. Aufnahme und Spielton müssen für die zeitliche Zuordnung synchron sein. Bildbewegung kann durch Kameradrehung, Bewegung der Spielfigur oder einen Perspektivwechsel entstehen. Die Kennzahl erlaubt daher keine Aussage über den Anteil eigener Schüsse in Bewegung oder über Counter-Strafing. Die Schwellen sind heuristisch und noch nicht an annotierten Valorant-Matches kalibriert.
+
+Dieselbe Messung lässt sich auf eigenen und Pro-POV-Videos ausführen. Die Ausgabe enthält pro Video die Anzahl messbarer und offener Kandidaten, Zeitstempel und den Anteil hoher Bildbewegung unter den messbaren Kandidaten. Für einen Vergleich sind vollständige POVs mit vergleichbarer Auflösung, Bildrate und Tonmischung geeignet. Die App liefert keine vorgefertigten Pro-Grenzwerte.
+
+```bash
+python -m coach measure-motion mein_match.mp4 pro_pov.mp4
+```
+
+## Experimentelle Szenenreferenzen
+
+Ein optionales Modell speichert Bild- und Bewegungsmerkmale annotierter VOD-Ausschnitte. Bei visueller Ähnlichkeit zeigt der Report die Trainingsszene separat als Referenz. Ihre Annotationen beschreiben die Referenzszene. Die Kennzahlen und der Bericht über deine Aufnahme funktionieren auch ohne diese Modelldatei.
 
 Schneide oder markiere kurze, aussagekräftige Szenen aus Valorant-VODs, die du verwenden darfst. Annotiere sie aus Sicht der jeweiligen Spielerin oder des jeweiligen Spielers. Erfasse Szenen, die sich visuell ähneln, aber unterschiedliche Entscheidungen zeigen. Nimm Szenen aus mehreren Matches auf und bewahre ganze Matches für die spätere Qualitätsprüfung auf. So kannst du prüfen, wie sich das Modell bei unbekannten Aufnahmen verhält.
 
@@ -68,7 +79,7 @@ Das Beispiel zeigt das Format. Ersetze den Videopfad, die Herkunft und die Annot
 python -m coach train manifest.json
 ```
 
-Standardmäßig schreibt der Befehl das trainierte Modell nach `data/valorant-model.json`. Setze für einen anderen Pfad sowohl `--output` beim Training als auch `COACH_MODEL_PATH` beim App-Start. Wiederhole das Training nach Änderungen am Manifest.
+Standardmäßig schreibt der Befehl das trainierte Modell nach `data/valorant-model.json`. Setze für einen anderen Pfad entweder `COACH_MODEL_PATH` beim Training und App-Start oder `--output` beim Training und `COACH_MODEL_PATH` beim App-Start. Wiederhole das Training nach Änderungen am Manifest.
 
 ### Kommandozeile
 
@@ -80,7 +91,7 @@ Die Kommandozeile legt `report.md` und `result.json` unter `data/cli/<name>/` ab
 
 ### Docker
 
-Erstelle die bereits von Docker Compose erwartete Konfigurationsdatei mit `cp -n .env.example .env`. Lege das Trainingsmanifest und seine Videodateien unter `data/train/` ab.
+Erstelle die bereits von Docker Compose erwartete Konfigurationsdatei mit `cp -n .env.example .env` und starte die App mit `docker compose up --build`. Für optionale Szenenreferenzen legst du das Trainingsmanifest und seine Videodateien unter `data/train/` ab.
 
 ```bash
 docker compose run --build --rm coach python -m coach train /app/data/train/manifest.json
@@ -92,8 +103,7 @@ Docker Compose stellt den gemeinsamen Datenordner für das Training und die App 
 ## Hinweise zur Analyse
 
 - Nimm in 16:9 mit Spielton und Standard-HUD auf. Killfeed und Ton helfen dem Coach, Schlüsselszenen zu finden. Vermeide Overlays über Minimap und Killfeed.
-- Die Zuordnung zu einem Trainingsclip ist eine Einschätzung anhand visueller und zeitlicher Ähnlichkeit. Prüfe den verlinkten Moment im eigenen Video. Map, Agent, Runde, Spielerperspektive und Ausgang eines Duells können sich zwischen den Videos unterscheiden.
-- Szenen mit geringer Ähnlichkeit bleiben ohne Bewertung. Das Modell liefert keinen kalibrierten Rang oder Gesamtscore. Die Qualität hängt von der Vielfalt und Genauigkeit der Trainingsannotation ab.
+- Die Analyse verwendet Schusskandidaten aus dem Ton und Änderungen im Bild. Karte und Agent kannst du im Upload angeben. Runden, eigene Tode, Utility und Minimap-Position werden derzeit nicht erkannt.
 
 ## Konfiguration
 
@@ -106,6 +116,6 @@ pip install -r requirements-dev.txt
 python -m pytest
 ```
 
-Die Tests erzeugen synthetische Videos. Sie prüfen Video-Signale, Frame-Extraktion, Uploads und Reports. Für eine Bewertung der Coaching-Qualität brauchst du eigene, separat annotierte Spielaufnahmen.
+Die Tests erzeugen synthetische Videos für Video-Signale, Bildbewegung, Frame-Extraktion, Uploads und Reports. Für die Qualitätsprüfung markiere in zurückgehaltenen Matches, ob der jeweilige Ton vom eigenen Schuss stammt und ob sich die Kamera unmittelbar davor bewegt. Vergleiche die Markierungen mit den Zeitstempeln und vermerke Treffer, Fehlalarme und offene Messungen separat.
 
 Valorant Coach AI ist ein Fan-Projekt. VALORANT ist eine Marke von Riot Games, Inc.

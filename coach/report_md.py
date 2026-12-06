@@ -6,6 +6,12 @@ from coach.llm.schemas import CATEGORY_LABELS, SITUATION_LABELS
 from coach.video.frames import fmt_time
 
 SEVERITY = {"high": "hoch", "medium": "mittel", "low": "gering"}
+SHOT_MOTION_STATE = {"high": "starke Bildbewegung", "low": "geringe Bildbewegung", "unknown": "unklar"}
+SHOT_MOTION_STATUS = {
+    "no_audio": "Das Video enthält keine Tonspur.",
+    "no_candidates": "In der Tonspur wurden keine Schusskandidaten gefunden.",
+    "unmeasurable": "Für die Schusskandidaten war keine Bildmessung möglich.",
+}
 
 
 def _moment_ref(moments_by_idx: dict, indices: list[int]) -> str:
@@ -13,26 +19,70 @@ def _moment_ref(moments_by_idx: dict, indices: list[int]) -> str:
     return ", ".join(refs)
 
 
+def _shot_motion_lines(metric: dict) -> list[str]:
+    lines = [
+        "## Bildbewegung vor Schusskandidaten",
+        "",
+        "Die Zeitpunkte stammen aus der Tonspur. Auch andere laute Geräusche können als Kandidaten auftauchen. "
+        "Optischer Fluss schätzt, wie stark sich das Bild kurz davor verändert. "
+        "Kameraschwenks und Animationen können das Signal beeinflussen.",
+        "",
+    ]
+    if status := SHOT_MOTION_STATUS.get(metric["status"]):
+        lines += [status, ""]
+    lines.append(
+        f"- {metric['measured']} von {metric['candidates']} Schusskandidaten eindeutig eingestuft"
+        f" · {metric['unknown']} unklar"
+    )
+    if metric["measured"]:
+        lines.append(f"- {metric['high']} mit starker und {metric['low']} mit geringer Bildbewegung")
+        if metric["high_ratio"] is not None:
+            percentage = f"{100 * metric['high_ratio']:.1f}".replace(".", ",").removesuffix(",0")
+            lines.append(f"- {percentage} % der eindeutig eingestuften Kandidaten mit starker Bildbewegung")
+    if events := metric.get("events"):
+        lines += ["", "### Zeitpunkte im Video", ""]
+        lines += [
+            f"- {fmt_time(event['time'])} · {SHOT_MOTION_STATE.get(event['state'], SHOT_MOTION_STATE['unknown'])}"
+            for event in events
+        ]
+    return [*lines, ""]
+
+
+def _reference_lines(match: dict, annotation: dict) -> list[str]:
+    description = annotation.get("what_happened", "").removeprefix("Ähnliche Trainingsszene: ")
+    lines = ["**Ähnliche Trainingsszene**", "", f"Quelle {match['source']}", "", annotation["title"], "", description, ""]
+    lines += [f"- {point}" for point in annotation.get("good_points", [])]
+    for mistake in annotation.get("mistakes", []):
+        fix = f" · {mistake['fix']}" if mistake.get("fix") else ""
+        lines.append(f"- {mistake['description']}{fix}")
+    if comparison := annotation.get("pro_comparison"):
+        lines += ["", f"**Coaching-Notiz zur Referenz.** {comparison}"]
+    return [*lines, ""]
+
+
 def to_markdown(result: dict, tone: str | None = None) -> str:
-    rep = result.get("report", {})
     ov = result.get("overview") or {}
     moments = result.get("moments", [])
     by_idx = {m["index"]: m for m in moments}
     tone = tone or result.get("tone")
     local = result.get("backend") == "local"
-    weak_title = "Was du kacke machst" if tone == "direkt" else "Woran du arbeiten musst"
+    rep = result.get("report", {})
+    summary = rep.get("summary", "")
     if local:
-        weak_title = "Mögliche Fehler zum Überprüfen"
+        # Older local reports aggregate copied reference annotations. Keep the
+        # original summary and render those annotations with their source.
+        rep = {}
+    weak_title = "Was du kacke machst" if tone == "direkt" else "Woran du arbeiten musst"
 
     lines = [
         "# Valorant Coach AI – Analyse",
         "",
-        f"**{rep.get('headline', '')}**",
+        f"**{result.get('report', {}).get('headline', '')}**",
         "",
         f"- Karte: {ov.get('map', '–')} · Agent: {ov.get('agent', '–')} · Modus: {ov.get('game_mode', '–')}"
         f" · Endstand: {ov.get('final_score', '–')}",
         "",
-        rep.get("summary", ""),
+        summary,
         "",
     ]
     if rep.get("overall_score") is not None:
@@ -45,8 +95,7 @@ def to_markdown(result: dict, tone: str | None = None) -> str:
         lines.append(f"| {CATEGORY_LABELS.get(c['category'], c['category'])} | {c['score']}/10 | {c['verdict']} |")
 
     if rep.get("strengths"):
-        strength_title = "Mögliche Stärken" if local else "Was du gut machst"
-        lines += ["", f"## {strength_title}", ""]
+        lines += ["", "## Was du gut machst", ""]
     for s in rep.get("strengths", []):
         ev = _moment_ref(by_idx, s.get("evidence_moments", []))
         lines.append(f"- **{s['title']}** – {s['detail']}" + (f" _(Belege: {ev})_" if ev else ""))
@@ -83,20 +132,32 @@ def to_markdown(result: dict, tone: str | None = None) -> str:
     if rep.get("progress_note"):
         lines += ["", "## Fortschritt", "", rep["progress_note"]]
 
+    if metric := (result.get("metrics") or {}).get("shot_motion"):
+        lines.extend(_shot_motion_lines(metric))
+
     lines += ["", "## Schlüsselmomente", ""]
+    if error := result.get("reference_error"):
+        lines += [error, ""]
     for m in moments:
         a = m.get("analysis")
         head = f"### #{m['index']} · {fmt_time(m['start'])}–{fmt_time(m['end'])}"
+        if local:
+            lines += [head, ""]
+            if match := m.get("model_match"):
+                if annotation := match.get("reference") or a:
+                    lines.extend(_reference_lines(match, annotation))
+            if error := m.get("error"):
+                lines += [error, ""]
+            continue
         if not a:
             lines += [head, "", f"_Nicht analysiert: {m.get('error', 'unbekannt')}_", ""]
             continue
         lines += [f"{head} · {a['title']}", ""]
-        if not local:
-            lines += [
-                f"_{SITUATION_LABELS.get(a['situation_type'], a['situation_type'])} · Ausgang: {a['outcome']}"
-                f" · Konfidenz: {a['confidence']}_",
-                "",
-            ]
+        lines += [
+            f"_{SITUATION_LABELS.get(a['situation_type'], a['situation_type'])} · Ausgang: {a['outcome']}"
+            f" · Konfidenz: {a['confidence']}_",
+            "",
+        ]
         lines += [a["what_happened"], ""]
         if match := m.get("model_match"):
             lines.append(f"- Trainingsreferenz: {match['source']}")

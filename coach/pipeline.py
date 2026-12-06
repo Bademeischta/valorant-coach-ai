@@ -7,7 +7,6 @@ import logging
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from math import floor
 from pathlib import Path
 from typing import Callable
 
@@ -15,10 +14,10 @@ from coach import __version__
 from coach.config import Settings, get_settings
 from coach.llm import prompts, schemas
 from coach.llm.backend import LLMBackend, LLMError, LLMRequest, Usage, make_backend
-from coach.local_coaching import analyze_moment, summarize
+from coach.local_coaching import find_reference, summarize
 from coach.local_model import LocalModel, sample_times
 from coach.pro_library import ProLibrary
-from coach.video.audio import find_audio_engagements
+from coach.video.audio import analyze_audio_engagements
 from coach.video.frames import (
     contact_sheet,
     encode_jpeg,
@@ -30,6 +29,7 @@ from coach.video.frames import (
     resize_width,
 )
 from coach.video.hud import find_killfeed_events
+from coach.video.metrics import shot_motion_metrics
 from coach.video.moments import Moment, build_moments
 from coach.video.probe import VideoInfo, probe_video
 
@@ -67,24 +67,31 @@ class Analyzer:
 
     # ------------------------------------------------------------------ Signale
     def detect_moments(self, info: VideoInfo, progress: ProgressFn = _noop, max_moments: int | None = None) -> list[Moment]:
+        moments, _ = self._detect_signals(info, progress, max_moments)
+        return moments
+
+    def _detect_signals(
+        self, info: VideoInfo, progress: ProgressFn, max_moments: int | None = None,
+    ) -> tuple[list[Moment], list[float]]:
         s = self.settings
         progress(0.04, "Suche Gefechte über Schussgeräusche und Killfeed …")
         with ThreadPoolExecutor(max_workers=2) as pool:
-            audio_f = pool.submit(find_audio_engagements, info.path) if info.has_audio else None
+            audio_f = pool.submit(analyze_audio_engagements, info.path) if info.has_audio else None
             kf_f = pool.submit(
                 find_killfeed_events, info.path, s.killfeed_roi, s.killfeed_ref_roi, s.killfeed_fps,
                 (info.width, info.height), info.duration,
                 lambda f: progress(0.04 + 0.21 * f, f"Scanne Video nach Gefechten … {int(f * 100)} %"),
             )
-            audio = audio_f.result() if audio_f else []
+            audio, onset_times = audio_f.result() if audio_f else ([], [])
             kills = kf_f.result()
         log.info("Signale: %d Audio-Cluster, %d Killfeed-Ereignisse", len(audio), len(kills))
-        return build_moments(
+        moments = build_moments(
             info.duration, audio, kills,
             max_moments=max_moments or s.max_moments,
             min_moments=s.min_moments,
             max_len=s.max_moment_seconds,
         )
+        return moments, onset_times
 
     # ---------------------------------------------------------------- Überblick
     def _overview(self, info: VideoInfo, hints: dict, usage: Usage) -> dict:
@@ -154,8 +161,12 @@ class Analyzer:
         md = moment.to_dict()
         jpegs, minimap, files = self._moment_frames(info, moment, frames_dir, f"m{moment.index:02d}")
         md["frames"] = files
-        if local_model is not None:
-            md.update(analyze_moment(local_model, [jpeg for jpeg, _ in jpegs]))
+        if self.backend is None:
+            md["analysis"] = None
+            if local_model is not None:
+                match = find_reference(local_model, [jpeg for jpeg, _ in jpegs])
+                if match is not None:
+                    md["model_match"] = match
             return md
 
         map_name = (overview or {}).get("map") or hints.get("map")
@@ -193,8 +204,6 @@ class Analyzer:
         self, overview: dict | None, moments: list[dict], hints: dict, tone: str | None,
         history: list[dict], usage: Usage,
     ) -> dict:
-        if self.backend is None:
-            return summarize(moments).model_dump()
         s = self.settings
         analyzed = [m for m in moments if m.get("analysis")]
         situations = [
@@ -246,13 +255,15 @@ class Analyzer:
     ) -> dict:
         hints = {k: v for k, v in (hints or {}).items() if v}
         local_model = None
+        reference_error = None
         if self.backend is None:
             try:
                 local_model = LocalModel.load(self.settings.local_model_path)
-            except FileNotFoundError as e:
-                raise AnalysisError("Kein lokales Modell vorhanden. Trainiere es mit python -m coach train manifest.json.") from e
+            except FileNotFoundError:
+                pass
             except (OSError, ValueError) as e:
-                raise AnalysisError(f"Lokales Modell konnte nicht geladen werden: {e}") from e
+                log.warning("Experimentelle Referenzen konnten nicht geladen werden: %s", e)
+                reference_error = "Die optionale Modelldatei für Referenzen konnte nicht geladen werden."
         out_dir = Path(out_dir)
         frames_dir = out_dir / "frames"
         frames_dir.mkdir(parents=True, exist_ok=True)
@@ -264,8 +275,13 @@ class Analyzer:
         if info.duration < 2:
             raise AnalysisError("Das Video ist zu kurz für eine Analyse.")
 
-        moments = self.detect_moments(info, progress)
-        progress(0.26, f"{len(moments)} Schlüsselmomente gefunden. Erstelle Match-Überblick …")
+        moments, onset_times = self._detect_signals(info, progress)
+        shot_motion = None
+        if self.backend is None:
+            progress(0.26, "Messe Bildbewegung vor akustischen Schusskandidaten …")
+            shot_motion = shot_motion_metrics(info, onset_times)
+        else:
+            progress(0.26, f"{len(moments)} Schlüsselmomente gefunden. Erstelle Match-Überblick …")
 
         overview: dict | None = None
         try:
@@ -302,11 +318,14 @@ class Analyzer:
             first_error = next((m.get("error") for m in results if m.get("error")), None)
             raise AnalysisError(first_error or "Es konnte kein Moment analysiert werden.")
 
-        progress(0.9, "Erstelle Coaching-Report …")
-        try:
-            report = self._report(overview, results, hints, tone, history or [], usage)
-        except LLMError as e:
-            raise AnalysisError(f"Report konnte nicht erstellt werden: {e}") from e
+        progress(0.9, "Erstelle Report …")
+        if shot_motion is not None:
+            report = summarize(shot_motion).model_dump()
+        else:
+            try:
+                report = self._report(overview, results, hints, tone, history or [], usage)
+            except LLMError as e:
+                raise AnalysisError(f"Report konnte nicht erstellt werden: {e}") from e
 
         result = {
             "version": __version__,
@@ -324,6 +343,10 @@ class Analyzer:
             "usage": usage.to_dict(self.settings),
             "elapsed_s": round(time.time() - started, 1),
         }
+        if shot_motion is not None:
+            result["metrics"] = {"shot_motion": shot_motion}
+        if reference_error is not None:
+            result["reference_error"] = reference_error
         (out_dir / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
         progress(1.0, "Fertig")
         return result

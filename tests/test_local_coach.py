@@ -44,7 +44,29 @@ def test_train_and_coach_through_upload(synth_video, tmp_path):
 
     with TestClient(create_app(settings)) as client:
         assert client.get("/api/config").json()["has_model"] is False
-        assert client.post("/api/analyses", files={"file": ("sample.mp4", b"video")}).status_code == 503
+        with synth_video.open("rb") as video:
+            upload = client.post("/api/analyses", files={"file": ("sample.mp4", video, "video/mp4")})
+        assert upload.status_code == 201, upload.text
+        job_path = f"/api/analyses/{upload.json()['id']}"
+
+        def finished_result():
+            deadline = time.monotonic() + 40
+            while time.monotonic() < deadline:
+                data = client.get(job_path).json()
+                if data["job"]["status"] in {"done", "error"}:
+                    assert data["job"]["status"] == "done", data["job"].get("error")
+                    return data["result"]
+                time.sleep(0.1)
+            raise AssertionError("Lokale Analyse wurde nicht fertig.")
+
+        baseline = finished_result()
+        assert baseline["backend"] == "local"
+        assert baseline["model"] is None
+        assert baseline["moments"][0]["analysis"] is None
+        metrics = baseline["metrics"]["shot_motion"]
+        assert metrics["candidates"] >= 4
+        assert metrics["measured"] + metrics["unknown"] == metrics["candidates"]
+
         subprocess.run(
             [sys.executable, "-m", "coach", "train", str(manifest), "--output", str(settings.local_model_path)],
             check=True,
@@ -55,21 +77,15 @@ def test_train_and_coach_through_upload(synth_video, tmp_path):
         white_frame = encode_jpeg(np.full((54, 96, 3), 255, dtype=np.uint8))
         assert model.predict([white_frame] * SAMPLE_COUNT) is None
 
-        with synth_video.open("rb") as video:
-            upload = client.post("/api/analyses", files={"file": ("sample.mp4", video, "video/mp4")})
-        assert upload.status_code == 201, upload.text
-        job_path = f"/api/analyses/{upload.json()['id']}"
-        deadline = time.monotonic() + 40
-        while time.monotonic() < deadline:
-            data = client.get(job_path).json()
-            if data["job"]["status"] in {"done", "error"}:
-                break
-            time.sleep(0.1)
-        assert data["job"]["status"] == "done", data["job"].get("error")
-        result = data["result"]
-        assert result["backend"] == "local"
-        assert result["moments"][0]["model_match"]["source"] == reference["source"]
+        assert client.post(f"{job_path}/retry").status_code == 200
+        result = finished_result()
+        first = result["moments"][0]
+        assert first["analysis"] is None
+        assert first["model_match"]["source"] == reference["source"]
+        assert first["model_match"]["reference"]["title"] == reference["analysis"]["title"]
+        assert result["metrics"]["shot_motion"] == metrics
         assert result["report"]["overall_score"] is None
-        assert result["report"]["weaknesses"][0]["evidence_moments"][0] == 0
-        assert result["report"]["training_plan"][0]["name"] == "Peek und Rückzug"
-        assert reference["source"] in client.get(f"{job_path}/report.md").text
+        assert result["report"]["weaknesses"] == []
+        assert result["report"]["training_plan"] == []
+        markdown = client.get(f"{job_path}/report.md").text
+        assert "Bildbewegung" in markdown and reference["source"] in markdown
