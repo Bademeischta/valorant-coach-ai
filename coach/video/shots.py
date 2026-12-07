@@ -78,6 +78,9 @@ class Thresholds:
     own_shot_score: float = 2.0
     # Kameradrehung, ab der ein Schuss als "nach einem Flick" gilt
     flick_dps: float = 150.0
+    # Anteil der Kameradrehung, der als scheinbare Parallaxe durchschlägt (kleine Sichtfeld- und
+    # Verfolgungsfehler wachsen mit der Drehgeschwindigkeit). Wird bei der Kalibrierung bestimmt.
+    rotation_leak: float = 0.0
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -339,7 +342,16 @@ def viewmodel_speed(before: np.ndarray, after: np.ndarray, dt: float) -> float |
     return float(np.hypot(dx, dy) / before.shape[1] / dt)
 
 
-def classify_movement(translation_dps: float | None, bob: float | None, thr: Thresholds) -> Movement:
+def body_motion(translation_dps: float | None, rotation_dps: float | None, thr: Thresholds) -> float | None:
+    """Parallaxe-Rest abzüglich des Anteils, der bei schneller Mausbewegung nur durchschlägt."""
+    if translation_dps is None:
+        return None
+    return max(0.0, translation_dps - thr.rotation_leak * (rotation_dps or 0.0))
+
+
+def classify_movement(translation_dps: float | None, bob: float | None, thr: Thresholds,
+                      rotation_dps: float | None = None) -> Movement:
+    translation_dps = body_motion(translation_dps, rotation_dps, thr)
     by_translation: Movement | None = None
     if translation_dps is not None:
         if translation_dps >= thr.moving_translation_dps:
@@ -552,7 +564,7 @@ def evaluate_movement(t: float, samples: list[Sample], camera: Camera, mask: np.
         flick=motion.rotation_dps >= thr.flick_dps,
         pair_end_ms=round((t - end.pts) * 1000),
     )
-    event["movement"] = classify_movement(motion.translation_dps, bob, thr)
+    event["movement"] = classify_movement(motion.translation_dps, bob, thr, motion.rotation_dps)
     if event["movement"] == "moving":
         # Richtung: letztes Paar plus die älteren Paare im Fenster, solange dort auch Bewegung war.
         # Einzelne Bildpaare streuen um ±20°, der Mittelwert ist deutlich stabiler.
@@ -560,7 +572,8 @@ def evaluate_movement(t: float, samples: list[Sample], camera: Camera, mask: np.
         cursor = start
         for _ in range(DIRECTION_PAIRS - 1):
             earlier, before = _pair_motion(pre, cursor, camera, mask)
-            if earlier is None or before is None or classify_movement(earlier.translation_dps, None, thr) != "moving":
+            if earlier is None or before is None or \
+                    classify_movement(earlier.translation_dps, None, thr, earlier.rotation_dps) != "moving":
                 break
             if earlier.direction is not None:
                 directions.append(earlier.direction)
@@ -576,7 +589,7 @@ def evaluate_movement(t: float, samples: list[Sample], camera: Camera, mask: np.
             earlier, before = _pair_motion(pre, cursor, camera, mask)
             if earlier is None or before is None:
                 break
-            if classify_movement(earlier.translation_dps, None, thr) == "moving":
+            if classify_movement(earlier.translation_dps, None, thr, earlier.rotation_dps) == "moving":
                 event["stopped_ms"] = round((t - cursor.pts) * 1000)
                 break
             cursor = before

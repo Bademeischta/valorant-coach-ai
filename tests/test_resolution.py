@@ -35,7 +35,9 @@ def test_1920x1324_keeps_aspect_and_estimates_fov(tmp_path, hfov):
     setup, events = _analyze(video)
     assert setup.geometry.aspect == pytest.approx(640 / 442, abs=0.01)
     assert setup.geometry.scene_size[1] == pytest.approx(320 * 442 / 640, abs=2)  # nicht auf 16:9 gestaucht
-    assert setup.sources["hfov"] == "video" and setup.hfov_deg == pytest.approx(hfov, abs=2.5)
+    assert setup.hfov_deg == pytest.approx(hfov, abs=2.5)
+    # 91,6° ist Valorants Wert für dieses Format; 103° weicht davon ab und kommt aus dem Video
+    assert setup.sources["hfov"] == ("valorant" if hfov < 95 else "video")
     for t in FLICKS:  # Mausdrehung ist keine Bewegung
         assert events[t]["movement"] == "still" and events[t]["flick"], events[t]
     for t in STILL:
@@ -99,3 +101,11 @@ def test_calibrate_and_validate_in_1920x1324(tmp_path):
     assert validation["passed"], validation["failures"]
     state = load_calibration(settings.calibration_path)
     assert state.validated and state.for_aspect(640 / 442) is state and not state.for_aspect(16 / 9).calibrated
+
+
+def test_valorant_fov_rule():
+    from coach.video.geometry import valorant_hfov
+
+    assert valorant_hfov(16 / 9) == pytest.approx(103.0)
+    assert valorant_hfov(1920 / 1324) == pytest.approx(91.4, abs=0.1)
+    assert valorant_hfov(4 / 3) == pytest.approx(86.6, abs=0.1)

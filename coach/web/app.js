@@ -432,7 +432,7 @@ function renderShots(metric, seek, frameUrl, jobId) {
       "Gemessen wird die Körperbewegung unmittelbar vor dem Schuss – Mausbewegung (Flicks, Tracking) zählt nicht als Fehler."));
 }
 
-const SOURCE = { auto: "automatisch erkannt", video: "aus dem Video geschätzt", calibration: "aus der Kalibrierung", config: "Einstellung" };
+const SOURCE = { auto: "automatisch erkannt", valorant: "Valorant-Wert für dieses Format", video: "aus dem Video geschätzt", calibration: "aus der Kalibrierung", config: "Einstellung" };
 
 function setupInfo(metric, setup) {
   const geo = setup.geometry;
@@ -750,8 +750,8 @@ async function loadRefs(box) {
 
 /* ---------------------------------------------------------------- Kalibrierung */
 const CAL_LABELS = {
-  still: ["Stehend", "Stillstehen und schießen"],
-  moving: ["Im Laufen", "Dauerhaft seitlich laufen (A/D) und dabei schießen"],
+  still: ["Stehend", "Stillstehen (keine Taste) und schießen"],
+  moving: ["Im Laufen", "In EINE Richtung durchlaufen (nur A oder nur D halten) und dabei schießen – nicht hin und her wechseln"],
   counter_strafe: ["Counter-Strafe", "Laufen, Gegentaste antippen, im Stillstand schießen, weiterlaufen"],
   flick: ["Flick", "Stillstehen, Maus schnell zu einem Ziel reißen, schießen"],
 };
@@ -800,13 +800,14 @@ function calibrationResult(result) {
     failureList(result.failures),
     h("div", { class: "stat-grid cal-stats" },
       h("div", { class: "stat" }, h("b", {}, pctOrDash(rep.translation.accuracy)), h("span", {}, "Trennschärfe Laufen/Stehen (nötig 90 %)")),
-      h("div", { class: "stat" }, h("b", {}, result.hfov_deg ? `${result.hfov_deg}°` : "–"), h("span", {}, "Sichtfeld (aus dem Flick-Clip)")),
+      h("div", { class: "stat" }, h("b", {}, result.hfov_deg ? `${result.hfov_deg}°` : "–"), h("span", {}, "Sichtfeld")),
       h("div", { class: "stat" }, h("b", {}, rep.viewmodel.used ? "ja" : "nein"), h("span", {}, "Waffen-Wippen genutzt"))),
     labelTable(rep.per_label),
     clipDiagnostics(result.clips),
     h("p", { class: "muted small" },
       `Schwellen: still ≤ ${thr.still_translation_dps.toFixed(1)} °/s, bewegt ≥ ${thr.moving_translation_dps.toFixed(1)} °/s, `,
-      `Flick ab ${Math.round(thr.flick_dps)} °/s.`,
+      `Flick ab ${Math.round(thr.flick_dps)} °/s`,
+      thr.rotation_leak ? `, Drehausgleich ${(thr.rotation_leak * 100).toFixed(1)} %.` : ".",
       result.aspect ? ` Gilt für Aufnahmen im Format ${result.aspect.toFixed(2)}:1 – bei anderer Auflösung neu kalibrieren.` : ""));
 }
 

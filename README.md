@@ -49,7 +49,7 @@ Valorant muss nicht in 16:9 laufen. Bei 1920×1324, 1280×1024 und ähnlichen Fo
 - Das Bild wird **nicht** auf 16:9 gestaucht. Die Messung arbeitet im Seitenverhältnis der Aufnahme. Gestaucht würde eine reine Mausdrehung wie Laufen aussehen.
 - Schwarze Balken (Letterbox/Pillarbox) werden erkannt und abgeschnitten.
 - HUD-Bereiche werden auf das Seitenverhältnis umgerechnet; Waffenmodell und Munitionsanzeige werden ohnehin pro Video gesucht.
-- Das **Sichtfeld** wird aus den Mausdrehungen im Video geschätzt, weil es bei anderen Formaten nicht 103° horizontal sein muss. Wird kein eindeutiger Wert gefunden, gilt der Wert aus der Kalibrierung bzw. `COACH_HFOV_DEG`.
+- Das **Sichtfeld** folgt Valorants Regel: Das vertikale Sichtfeld ist fest, schmalere Formate zeigen seitlich weniger (16:9 = 103°, 1920×1324 ≈ 91,4°, 4:3 ≈ 86,6°). Zur Kontrolle wird es zusätzlich aus den Mausdrehungen im Video geschätzt; nur wenn diese Schätzung deutlich abweicht (z.B. gezoomte Aufnahme), gilt sie.
 
 Die Monitorfrequenz (z.B. 180 Hz) spielt keine Rolle, nur die Bildrate der Aufnahme. 60 fps sind ideal, 30 fps gehen auch.
 
@@ -73,12 +73,12 @@ Nimm in der Range mit deinen normalen Aufnahme-Einstellungen je einen Clip von 3
 
 | Clip | Was du machst |
 |---|---|
-| Stehend | Stillstehen und schießen |
-| Im Laufen | Dauerhaft seitlich laufen (A/D) und dabei schießen |
+| Stehend | Stillstehen (keine Bewegungstaste) und schießen |
+| Im Laufen | In **eine** Richtung durchlaufen (nur A oder nur D halten) und dabei schießen. Nicht hin und her wechseln: Beim Richtungswechsel stehst du kurz still. |
 | Counter-Strafe | Laufen, Gegentaste antippen, im Stillstand schießen, weiterlaufen |
 | Flick | Stillstehen, Maus schnell zu einem Ziel reißen, schießen |
 
-**Die Kalibrierung gilt nur, wenn sie besteht.** Bedingungen pro Clip-Art: mindestens 8 messbare Schüsse, mindestens 85 % der laut Munitionsanzeige abgegebenen Kugeln einem Schussgeräusch zugeordnet, 85 % richtig eingeordnet, höchstens 30 % „unklar“; Stehen und Laufen müssen sich zu mindestens 90 % trennen lassen. Fällt sie durch, nennt der Coach die Gründe und arbeitet weiter mit Standardschwellen. Unter „Details pro Clip“ steht, ob die Munition gelesen wurde, wie viele Kugeln sie zeigt und ob der Ton versetzt war. „Munition sinkt nicht“ heißt meist: In der Range ist „Unendliche Munition“ an. Denselben Clip als „stehend“ und „laufend“ einzureichen wird abgelehnt.
+**Die Kalibrierung gilt nur, wenn sie besteht.** Bedingungen pro Clip-Art: mindestens 8 messbare Schüsse, mindestens 85 % der laut Munitionsanzeige abgegebenen Kugeln einem Schussgeräusch zugeordnet, 85 % richtig eingeordnet, höchstens 30 % „unklar“; Stehen und Laufen müssen sich zu mindestens 90 % trennen lassen. Die Kalibrierung lernt außerdem, wie stark schnelle Flicks die Messung verfälschen (Drehausgleich). Fällt sie durch, nennt der Coach die Gründe und arbeitet weiter mit Standardschwellen. Unter „Details pro Clip“ steht, ob die Munition gelesen wurde, wie viele Kugeln sie zeigt und ob der Ton versetzt war. „Munition sinkt nicht“ heißt meist: In der Range ist „Unendliche Munition“ an. Denselben Clip als „stehend“ und „laufend“ einzureichen wird abgelehnt.
 
 **Im Browser:** Tab „Kalibrierung“ öffnen, die Clips in die Felder ziehen, „Kalibrieren“ klicken. Nach bestandener Kalibrierung erscheint das Formular „Prüfen“ für die zweite Runde.
 

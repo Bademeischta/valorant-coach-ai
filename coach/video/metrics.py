@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Callable
 
 from coach.config import Settings
+from coach.video.geometry import valorant_hfov
 from coach.video.hud_detect import prepare_setup
 from coach.video.hud_overlay import save_hud_overlay
 from coach.video.probe import VideoError, VideoInfo
@@ -29,7 +30,7 @@ def ignore_bob_after_recoil(own: list[dict], thr: Thresholds) -> None:
     previous = float("-inf")
     for e in own:
         if e["time"] - previous <= RECOIL_SETTLE and e.get("viewmodel") is not None:
-            movement = classify_movement(e.get("translation_dps"), None, thr)
+            movement = classify_movement(e.get("translation_dps"), None, thr, e.get("rotation_dps"))
             if movement != e["movement"]:
                 e["movement"] = movement
                 if movement != "moving":
@@ -82,7 +83,7 @@ def shot_metrics(
         if matching is not state:  # anderes Format als bei der Kalibrierung
             state, thr = matching, matching.thresholds
             if setup.sources.get("hfov") == "calibration":
-                setup.hfov_deg, setup.sources["hfov"] = settings.hfov_deg, "config"
+                setup.hfov_deg, setup.sources["hfov"] = valorant_hfov(setup.geometry.aspect, settings.hfov_deg), "valorant"
         analysis = analyze_shots(info, candidates, setup, thr, own_mode=settings.own_shot_mode,
                                  thumbnail_dir=thumbnail_dir, progress=lambda f: report(0.2 + 0.8 * f))
         events, steps, readable_ratio = analysis.events, analysis.steps, analysis.readable_ratio

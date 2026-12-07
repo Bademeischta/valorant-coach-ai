@@ -105,6 +105,16 @@ def adapt_roi(roi: ROI, aspect: float, reference: float = REFERENCE_ASPECT) -> R
     return (nx0, y0, nx1, y1)
 
 
+def valorant_hfov(aspect: float, hfov_16_9: float = 103.0) -> float:
+    """Horizontales Sichtfeld, das Valorant bei diesem Seitenverhältnis rendert.
+
+    Valorant hält das vertikale Sichtfeld fest (103° horizontal bei 16:9 ≈ 70,5° vertikal). Schmalere
+    Formate wie 1920×1324 oder 4:3 zeigen daher seitlich weniger: 1920×1324 ≈ 91,3°.
+    """
+    half = np.tan(np.radians(hfov_16_9) / 2) / REFERENCE_ASPECT * aspect
+    return float(np.degrees(2 * np.arctan(half)))
+
+
 def roi_pixels(roi: ROI, size: tuple[int, int]) -> tuple[int, int, int, int]:
     w, h = size
     x0, y0, x1, y1 = roi

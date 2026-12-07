@@ -76,7 +76,7 @@ def test_calibration_passes_on_clean_range_clips(range_clips, tmp_path):
         assert row["correct"] == 1.0, label
     for clip in result["clips"]:  # 70 ms Ton-Versatz erkannt und ausgeglichen
         assert clip["ammo"]["av_offset_ms"] == pytest.approx(70, abs=20), clip
-    assert result["hfov_deg"] == pytest.approx(103, abs=2)  # aus dem Flick-Clip geschätzt
+    assert result["hfov_deg"] == pytest.approx(103, abs=0.1)  # Valorant bei 16:9
     assert result["aspect"] == pytest.approx(16 / 9, abs=0.01)  # gilt nur für Videos im selben Format
     assert "BESTANDEN" in format_report(result)
 
@@ -162,3 +162,26 @@ def test_failure_messages_name_the_ammo_problem():
     half = [{"own": True, "translation_dps": 1.0, "viewmodel": None}] * 5 + shots
     _, failures = _evaluate({"still": half}, Thresholds(), "ammo", {"still": {"bullets": 10, "readable": 1.0}})
     assert any("50% der abgegebenen Kugeln" in f for f in failures)
+
+
+def test_rotation_leak_is_learned_from_fast_flicks():
+    # Echte Flicks (150–600 °/s) erzeugen durch kleine Sichtfeld-/Verfolgungsfehler scheinbare
+    # Parallaxe proportional zur Drehung – ohne Ausgleich überlappen sie mit Laufen.
+    import numpy as np
+
+    from coach.calibration import fit_rotation_leak
+    from coach.video.shots import Thresholds, classify_movement
+
+    rng = np.random.default_rng(0)
+    moving = [{"translation_dps": float(v), "rotation_dps": 20.0} for v in rng.uniform(12, 40, 40)]
+    still = [{"translation_dps": float(v), "rotation_dps": 5.0} for v in rng.uniform(0, 3, 40)]
+    flicks = [{"translation_dps": 0.04 * r + n, "rotation_dps": r}
+              for r, n in zip(rng.uniform(150, 600, 40).tolist(), rng.uniform(0, 2, 40).tolist(), strict=True)]
+    assert band([e["translation_dps"] for e in moving], [e["translation_dps"] for e in still + flicks])[2] < 0.9
+    leak, (still_t, moving_t, acc) = fit_rotation_leak(moving, still + flicks)
+    assert 0 < leak <= 0.05 and acc >= 0.98
+    thr = Thresholds(moving_translation_dps=moving_t, still_translation_dps=still_t, rotation_leak=leak)
+    assert classify_movement(15.0, None, thr, rotation_dps=500.0) != "moving"   # schneller Flick
+    assert classify_movement(15.0, None, thr, rotation_dps=10.0) == "moving"    # Laufen
+    # Ohne Flicks im Datensatz gibt es keinen Grund für einen Ausgleich
+    assert fit_rotation_leak(moving, still)[0] == 0.0

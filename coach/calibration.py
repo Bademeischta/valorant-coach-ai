@@ -27,7 +27,7 @@ from coach.video.hud_detect import prepare_setup
 from coach.video.frames import extract_frame
 from coach.video.hud_overlay import read_ammo_at, save_hud_overlay
 from coach.video.probe import probe_video
-from coach.video.shots import ASPECT_TOLERANCE, CALIBRATION_VERSION, Thresholds, analyze_shots, classify_movement, load_calibration
+from coach.video.shots import ASPECT_TOLERANCE, CALIBRATION_VERSION, Thresholds, body_motion, analyze_shots, classify_movement, load_calibration
 
 LABELS: dict[str, str] = {
     "still": "Stehend geschossen",
@@ -57,6 +57,7 @@ class ClipFeatures:
     hfov: float | None = None
     aspect: float | None = None
     ammo: dict = field(default_factory=dict)  # Diagnose: Lesbarkeit, Kugeln laut Munition, Ton-Versatz
+    hfov_estimate: float | None = None        # Schätzung aus dem Video (nur zur Kontrolle)
 
 
 def fingerprint(path: Path) -> str:
@@ -110,7 +111,8 @@ def collect_clip(path: Path, label: str, settings: Settings, fp: str = "") -> Cl
         "votes": diagnostics.get("ammo_votes"),
         "av_offset_ms": round(analysis.av_offset * 1000),
     }
-    return ClipFeatures(label, path, fp, analysis.events, diagnostics.get("hfov_estimate"), setup.geometry.aspect, ammo)
+    return ClipFeatures(label, path, fp, analysis.events, setup.hfov_deg, setup.geometry.aspect, ammo,
+                        diagnostics.get("hfov_estimate"))
 
 
 def best_split(positive: list[float], negative: list[float]) -> tuple[float, float]:
@@ -145,6 +147,28 @@ def band(positive: list[float], negative: list[float]) -> tuple[float, float, fl
     return min(still_t, moving_t), moving_t, acc
 
 
+LEAK_GRID = np.arange(0.0, 0.0601, 0.0025)  # geprüfte Drehanteile (0–6 % der Drehgeschwindigkeit)
+
+
+def fit_rotation_leak(moving: list[dict], still: list[dict]) -> tuple[float, tuple[float, float, float]]:
+    """Drehanteil, der Laufen und Nicht-Laufen am besten trennt, und das zugehörige Schwellenband.
+
+    Kleine Sichtfeld- oder Verfolgungsfehler erzeugen bei schnellen Flicks scheinbare Parallaxe,
+    proportional zur Drehgeschwindigkeit. Ein größerer Anteil wird nur genommen, wenn er die Trennung
+    wirklich verbessert (sonst bleibt es beim kleineren).
+    """
+    best: tuple[float, tuple[float, float, float]] | None = None
+    for k in LEAK_GRID:
+        thr = Thresholds(rotation_leak=float(k))
+        pos = [v for e in moving if (v := body_motion(e.get("translation_dps"), e.get("rotation_dps"), thr)) is not None]
+        neg = [v for e in still if (v := body_motion(e.get("translation_dps"), e.get("rotation_dps"), thr)) is not None]
+        result = band(pos, neg)
+        if best is None or result[2] > best[1][2] + 0.005:
+            best = (round(float(k), 4), result)
+    assert best is not None
+    return best
+
+
 def _values(events: list[dict], key: str) -> list[float]:
     return [float(e[key]) for e in events if e.get(key) is not None]
 
@@ -177,7 +201,8 @@ def _evaluate(by_label: dict[str, list[dict]], thresholds: Thresholds, own_mode:
         if not shots:
             continue
         confirmed = [e for e in shots if e.get("own")] if own_mode != "spike" else list(shots)
-        states = [classify_movement(e.get("translation_dps"), e.get("viewmodel"), thresholds) for e in confirmed]
+        states = [classify_movement(e.get("translation_dps"), e.get("viewmodel"), thresholds, e.get("rotation_dps"))
+                  for e in confirmed]
         expected = "moving" if label == "moving" else "still"
         known = [s for s in states if s != "unclear"]
         totals = ammo.get(label, {})
@@ -251,7 +276,7 @@ def calibrate(
             "Zu wenige messbare, bestätigte Schüsse für die Bewegungserkennung. Prüfe mit `hud-check`, ob die "
             "Munitionsanzeige gelesen wird, und nimm eine Szene mit Struktur auf (keine leere Wand)."
         )
-    still_t, moving_t, separation = band(trans_pos, trans_neg)
+    leak, (still_t, moving_t, separation) = fit_rotation_leak(moving_shots, still_shots)
 
     # Wippen der Waffe: nur verwenden, wenn es wirklich trennt
     bob_pos, bob_neg = _values(moving_shots, "viewmodel"), _values(still_shots, "viewmodel")
@@ -275,6 +300,7 @@ def calibrate(
         moving_bob=None if bob_moving is None else round(bob_moving, 4),
         still_bob=None if bob_still is None else round(bob_still, 4),
         flick_dps=round(flick_t, 1),
+        rotation_leak=leak,
     )
     per_label, failures = _evaluate(by_label, thresholds, own_mode, _ammo_totals(features))
     if separation < MIN_SEPARATION:
@@ -296,7 +322,7 @@ def calibrate(
         "own_mode": own_mode,
         "report": {
             "translation": {"still": thresholds.still_translation_dps, "moving": thresholds.moving_translation_dps,
-                            "accuracy": round(separation, 3)},
+                            "accuracy": round(separation, 3), "rotation_leak": leak},
             "viewmodel": {"used": bob_moving is not None, "accuracy": None if bob_acc is None else round(bob_acc, 3)},
             "flick": {"threshold": thresholds.flick_dps, "accuracy": None if flick_acc is None else round(flick_acc, 3)},
             "per_label": per_label,
@@ -341,7 +367,11 @@ def validate(
 
 def _clip_info(f: ClipFeatures) -> dict:
     return {"video": f.video.name, "label": f.label, "shots": len(f.shots), "fingerprint": f.fingerprint,
-            "aspect": None if f.aspect is None else round(f.aspect, 3), "ammo": f.ammo}
+            "aspect": None if f.aspect is None else round(f.aspect, 3), "ammo": f.ammo,
+            "hfov_estimate": None if f.hfov_estimate is None else round(f.hfov_estimate, 1),
+            # Messwerte der bestätigten Schüsse: [Zeit, Parallaxe °/s, Drehung °/s, Waffen-Wippen]
+            "measurements": [[e["time"], e.get("translation_dps"), e.get("rotation_dps"), e.get("viewmodel")]
+                             for e in f.shots if e.get("own")]}
 
 
 def _aspect(features: list[ClipFeatures]) -> float | None:
@@ -410,7 +440,8 @@ def format_report(result: dict) -> str:
         f"  · Trennschärfe {_pct(rep['translation']['accuracy'])}",
         f"Waffen-Wippen:      {'wird genutzt' if rep['viewmodel']['used'] else 'nicht genutzt'}",
         f"Flick-Erkennung:    ab {thr['flick_dps']:.0f} °/s",
-        f"Sichtfeld:          {result['hfov_deg']} °" if result.get("hfov_deg") else "Sichtfeld:          nicht geschätzt (Flick-Clip hilft)",
+        f"Drehausgleich:      {thr.get('rotation_leak', 0) * 100:.1f} % der Drehgeschwindigkeit",
+        f"Sichtfeld:          {result['hfov_deg']} °" if result.get("hfov_deg") else "Sichtfeld:          –",
         "",
         *_table(rep["per_label"]),
         *_clip_lines(result.get("clips", [])),

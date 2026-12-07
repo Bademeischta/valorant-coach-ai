@@ -21,7 +21,7 @@ import numpy as np
 
 from coach.config import ROI, Settings
 from coach.video.ammo import MAX_SHOTS_PER_STEP, read_numbers
-from coach.video.geometry import adapt_roi, crop_roi, detect_content, estimate_hfov
+from coach.video.geometry import adapt_roi, crop_roi, detect_content, estimate_hfov, valorant_hfov
 from coach.video.probe import VideoInfo
 from coach.video.shots import (
     CROSSHAIR_ROI,
@@ -36,6 +36,7 @@ from coach.video.shots import (
     walk_windows,
 )
 
+FOV_MISMATCH = 6.0        # ° Abweichung von Valorants Regel, ab der die Schätzung aus dem Video gilt
 CELL = 5                  # Zellgröße der Reaktionskarte in Pixeln (Szenengröße)
 MAX_EVENTS = 80
 MIN_EVENTS = 6
@@ -159,10 +160,13 @@ def prepare_setup(
     aspect, reference = geometry.aspect, settings.hud_reference_aspect
     defaults = {name: adapt_roi(getattr(settings, f"{name}_roi"), aspect, reference)
                 for name in ("minimap", "killfeed", "weapon", "ammo")}
-    fallback_hfov = calibration_hfov or settings.hfov_deg
+    # Sichtfeld nach Valorants Regel; eine Schätzung aus dem Video (oder der Kalibrierung) gilt nur,
+    # wenn sie deutlich abweicht – etwa bei gezoomter oder ungewöhnlich skalierter Aufnahme.
+    rule_hfov = valorant_hfov(aspect, settings.hfov_deg)
     setup = ShotSetup(geometry, defaults["weapon"], defaults["ammo"], defaults["minimap"], defaults["killfeed"],
-                      fallback_hfov, sources={"weapon": "config", "ammo": "config",
-                                              "hfov": "calibration" if calibration_hfov else "config"})
+                      rule_hfov, sources={"weapon": "config", "ammo": "config", "hfov": "valorant"})
+    if calibration_hfov is not None and abs(calibration_hfov - rule_hfov) > FOV_MISMATCH:
+        setup.hfov_deg, setup.sources["hfov"] = calibration_hfov, "calibration"
     diagnostics: dict = {"geometry": geometry.to_dict(), "events": 0, "ammo_votes": 0, "static_fraction": None,
                          "hfov_estimate": None, "heat": None}
     if not settings.auto_hud or not candidates:
@@ -236,8 +240,11 @@ def prepare_setup(
     if settings.auto_fov:
         estimate = estimate_hfov(pairs, size)
         diagnostics["hfov_estimate"] = estimate
-        if estimate is not None:
-            setup.hfov_deg, setup.sources["hfov"] = estimate, "video"
+        if estimate is not None:  # Die Schätzung aus diesem Video geht einer älteren Kalibrierung vor
+            if abs(estimate - rule_hfov) > FOV_MISMATCH:
+                setup.hfov_deg, setup.sources["hfov"] = estimate, "video"
+            else:
+                setup.hfov_deg, setup.sources["hfov"] = rule_hfov, "valorant"
 
     if len(statics) >= MIN_STATIC_FRAMES:
         std = np.std(np.stack(statics).astype(np.float32), axis=0)
