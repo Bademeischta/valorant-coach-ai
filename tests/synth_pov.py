@@ -11,6 +11,7 @@ from __future__ import annotations
 import subprocess
 import tempfile
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Callable
 
@@ -40,6 +41,24 @@ class Scenario:
     start_ammo: int = 25
     gun_side: str = "right"                  # "left" = Linkshänder-Waffenmodell
     ammo_box: tuple[int, int] = (372, 326)   # linke obere Ecke der Munitionsanzeige
+    # Nachladen: (Zeitpunkt, neuer Munitionsstand). Die Waffe senkt sich vorher ab,
+    # beim Einrasten des Magazins gibt es ein kurzes Klickgeräusch und die Anzeige springt hoch.
+    reloads: list[tuple[float, int]] = field(default_factory=list)
+    fps: int = FPS
+    # Spielbild-Größe und Sichtfeld (z.B. 640×442 ≈ 1920×1324) und optional schwarze Balken
+    width: int = W
+    height: int = H
+    hfov: float = HFOV
+    frame_height: int | None = None  # > height → Letterbox (Balken oben/unten)
+
+    def ammo_at(self, t: float) -> int:
+        events = sorted([(s, "shot", 0) for s in self.own_shots] + [(r, "reload", n) for r, n in self.reloads])
+        ammo = self.start_ammo
+        for when, kind, value in events:
+            if when > t:
+                break
+            ammo = value if kind == "reload" else ammo - 1
+        return ammo
 
 
 def _texture(seed: int, size: int = 2048) -> np.ndarray:
@@ -51,24 +70,44 @@ def _texture(seed: int, size: int = 2048) -> np.ndarray:
 
 _FAR = _texture(1)
 _NEAR = _texture(2)
-_FOCAL = (W / 2) / np.tan(np.radians(HFOV) / 2)
-_U, _V = np.meshgrid(np.arange(W, dtype=np.float32), np.arange(H, dtype=np.float32))
-_DX = (_U - (W - 1) / 2) / _FOCAL
-_DY = (_V - (H - 1) / 2) / _FOCAL
-_UPPER = _V < H * 0.55
+# Mipmapping wie in echten Spielen: bei flachem Blickwinkel (viele Texel pro Pixel) eine
+# vorgefilterte, unschärfere Textur verwenden, sonst flimmert die Textur (Aliasing).
+_MIP_SIGMAS = (0.0, 1.5, 4.0, 10.0)
+_MIP_LIMITS = (2.0, 5.0, 12.0)
 
 
-def _render_scene(cam: CameraState) -> np.ndarray:
+def _mips(tex: np.ndarray) -> list[np.ndarray]:
+    return [tex if s == 0 else cv2.GaussianBlur(tex, (0, 0), s) for s in _MIP_SIGMAS]
+
+
+_FAR_MIPS = _mips(_FAR)
+_NEAR_MIPS = _mips(_NEAR)
+@lru_cache
+def _grids(w: int, h: int, hfov: float):
+    focal = (w / 2) / np.tan(np.radians(hfov) / 2)
+    u, v = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
+    return focal, (u - (w - 1) / 2) / focal, (v - (h - 1) / 2) / focal, v < h * 0.55
+
+
+def _render_scene(cam: CameraState, w: int = W, h: int = H, hfov: float = HFOV) -> np.ndarray:
+    focal, _DX, _DY, _UPPER = _grids(w, h, hfov)
     yaw = np.radians(cam.yaw_deg)
     wx = np.cos(yaw) * _DX + np.sin(yaw)
     wz = -np.sin(yaw) * _DX + np.cos(yaw)
-    out = np.empty((H, W), dtype=np.uint8)
-    for plane_z, tex, mask in ((20.0, _FAR, _UPPER), (3.0, _NEAR, ~_UPPER)):
-        scale = _FOCAL / plane_z  # ~1 Texel pro Bildpunkt in Blickrichtung
+    out = np.empty((h, w), dtype=np.uint8)
+    for plane_z, mips, mask in ((20.0, _FAR_MIPS, _UPPER), (3.0, _NEAR_MIPS, ~_UPPER)):
+        scale = focal / plane_z  # ~1 Texel pro Bildpunkt in Blickrichtung
         t = (plane_z - cam.z) / np.maximum(wz, 1e-3)
         map_x = ((cam.x + t * wx) * scale + 1024).astype(np.float32)
         map_y = ((cam.y + t * _DY) * scale + 1024).astype(np.float32)
-        rendered = cv2.remap(tex, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_WRAP)
+        footprint = np.maximum.reduce([np.abs(np.gradient(map_x, axis=1)), np.abs(np.gradient(map_x, axis=0)),
+                                       np.abs(np.gradient(map_y, axis=1)), np.abs(np.gradient(map_y, axis=0))])
+        level = np.digitize(footprint, _MIP_LIMITS)
+        rendered = np.zeros((h, w), dtype=np.uint8)
+        for lvl in np.unique(level[mask]):
+            sel = (level == lvl) & mask
+            img = cv2.remap(mips[lvl], map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_WRAP)
+            rendered[sel] = img[sel]
         out[mask] = rendered[mask]
     return out
 
@@ -78,7 +117,12 @@ def _draw_overlay(frame: np.ndarray, t: float, cam: CameraState, scenario: Scena
     bob_x = 4 * np.sin(2 * np.pi * 1.6 * t) if cam.moving else 0.0
     bob_y = 7 * abs(np.sin(2 * np.pi * 1.6 * t)) if cam.moving else 0.0
     recoil = max((22 * np.exp(-(t - s) / 0.05) for s in scenario.own_shots if 0 <= t - s < 0.15), default=0.0)
-    ox, oy = int(round(bob_x)), int(round(bob_y - recoil))
+    # Nachladeanimation: Waffe senkt sich 0,6 s vor dem Einrasten ab und kommt danach zurück
+    dip = max((40 * np.sin(np.pi * (t - (r - 0.6)) / 0.9) for r, _ in scenario.reloads if 0 <= t - (r - 0.6) < 0.9),
+              default=0.0)
+    # HUD und Waffe sind unten verankert: bei höheren Bildern nach unten verschieben
+    oy_hud = frame.shape[0] - H
+    ox, oy = int(round(bob_x)), int(round(bob_y - recoil + dip)) + oy_hud
     mirror = scenario.gun_side == "left"
 
     def px(x: int) -> int:
@@ -94,10 +138,11 @@ def _draw_overlay(frame: np.ndarray, t: float, cam: CameraState, scenario: Scena
         cv2.circle(frame, (px(462) + ox, 220 + oy), 26, (180, 240, 255), -1)
     # Munitionsanzeige auf HUD-Hintergrund
     ax, ay = scenario.ammo_box
+    ay += oy_hud
     cv2.rectangle(frame, (ax, ay), (ax + 114, ay + 30), (25, 25, 25), -1)
     cv2.putText(frame, f"{ammo:02d}", (ax + 18, ay + 26), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (240, 240, 240), 2, cv2.LINE_AA)
     # Statisches Fadenkreuz
-    cx, cy = W // 2, H // 2
+    cx, cy = frame.shape[1] // 2, frame.shape[0] // 2
     cv2.line(frame, (cx - 6, cy), (cx + 6, cy), (0, 255, 255), 1)
     cv2.line(frame, (cx, cy - 6), (cx, cy + 6), (0, 255, 255), 1)
 
@@ -110,25 +155,34 @@ def _audio(scenario: Scenario) -> bytes:
         i = int(s * SAMPLE_RATE)
         length = int(0.012 * SAMPLE_RATE)
         audio[i : i + length] += rng.uniform(-0.9, 0.9, min(length, n - i))
+    for r, _ in scenario.reloads:  # Magazin rastet ein: kurzer, lauter Klick
+        i = int(r * SAMPLE_RATE)
+        length = int(0.006 * SAMPLE_RATE)
+        audio[i : i + length] += rng.uniform(-0.7, 0.7, min(length, n - i))
     return (np.clip(audio, -1, 1) * 32767).astype(np.int16).tobytes()
 
 
 def render(scenario: Scenario, path: Path) -> Path:
     frames = []
-    ammo = scenario.start_ammo
-    for i in range(int(scenario.duration * FPS)):
-        t = i / FPS
-        ammo = scenario.start_ammo - sum(1 for s in scenario.own_shots if s <= t)
+    fps = scenario.fps
+    size = (scenario.width, scenario.frame_height or scenario.height)
+    for i in range(int(scenario.duration * fps)):
+        t = i / fps
+        ammo = scenario.ammo_at(t)
         cam = scenario.motion(t)
-        frame = cv2.cvtColor(_render_scene(cam), cv2.COLOR_GRAY2BGR)
+        frame = cv2.cvtColor(_render_scene(cam, scenario.width, scenario.height, scenario.hfov), cv2.COLOR_GRAY2BGR)
         _draw_overlay(frame, t, cam, scenario, ammo)
+        if scenario.frame_height and scenario.frame_height > scenario.height:
+            top = (scenario.frame_height - scenario.height) // 2
+            bottom = scenario.frame_height - scenario.height - top
+            frame = cv2.copyMakeBorder(frame, top, bottom, 0, 0, cv2.BORDER_CONSTANT, value=(0, 0, 0))
         frames.append(frame.tobytes())
     with tempfile.TemporaryDirectory() as tmp:
         audio_path = Path(tmp) / "audio.raw"
         audio_path.write_bytes(_audio(scenario))
         subprocess.run(
             ["ffmpeg", "-v", "error", "-y",
-             "-f", "rawvideo", "-pixel_format", "bgr24", "-video_size", f"{W}x{H}", "-framerate", str(FPS), "-i", "-",
+             "-f", "rawvideo", "-pixel_format", "bgr24", "-video_size", f"{size[0]}x{size[1]}", "-framerate", str(fps), "-i", "-",
              "-f", "s16le", "-ar", str(SAMPLE_RATE), "-ac", "1", "-i", str(audio_path),
              "-c:v", "libx264", "-preset", "ultrafast", "-crf", "16", "-pix_fmt", "yuv420p",
              "-c:a", "aac", "-shortest", str(path)],

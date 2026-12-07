@@ -64,9 +64,9 @@ def test_train_and_coach_through_upload(synth_video, tmp_path):
         assert baseline["model"] is None
         assert baseline["moments"][0]["analysis"] is None
         metrics = baseline["metrics"]["shots"]
-        # Das Testvideo hat Schussgeräusche, aber keine Waffe im Bild → keine eigenen Schüsse
+        # Das Testvideo hat Schussgeräusche, aber keine Munitionsanzeige → nichts wird als eigener Schuss gezählt
         assert metrics["candidates"] >= 4
-        assert metrics["status"] == "no_own_shots" and metrics["own_shots"] == 0
+        assert metrics["status"] == "ammo_unreadable" and metrics["own_shots"] == 0
         assert metrics["other_sounds"] + metrics["unverified"] == metrics["candidates"]
 
         subprocess.run(

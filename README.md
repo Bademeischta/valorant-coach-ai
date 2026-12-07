@@ -23,30 +23,51 @@ COACH_LLM_BACKEND=mock python -m coach serve
 
 ## Schüsse in Bewegung (Counter-Strafing)
 
-In Valorant streuen Waffen in Bewegung extrem. Der Coach misst deshalb für jeden eigenen Schuss, ob du dich in den 0,2 Sekunden davor noch bewegt hast:
+In Valorant streuen Waffen in Bewegung extrem. Der Coach misst deshalb für jeden eigenen Schuss, ob du dich unmittelbar davor noch bewegt hast:
 
 1. **Schusskandidaten aus dem Ton:** Jeder scharfe Knall in der Tonspur ist ein Kandidat, auch einzelne Taps.
-2. **Eigener Schuss?** Direkt nach dem eigenen Schuss springen Waffenmodell (Rückstoß, Mündungsfeuer) und Munitionsanzeige. Bei Gegnerschüssen, Teammates und Utility passiert dort nichts – diese Geräusche fallen raus. Mitten im Spray verdeckt der Rückstoß den nächsten Schuss, deshalb zählen Kugeln direkt nach einem eigenen Schuss mit.
-3. **Maus oder Körper?** Getrackte Bildpunkte werden über das feste Valorant-Sichtfeld (103°) in Blickrichtungen umgerechnet. Eine reine Kameradrehung bewegt alle Richtungen gleich, egal wie weit ein Objekt entfernt ist. Was diese Drehung nicht erklärt – nahe Objekte ziehen schneller vorbei als ferne, beim Vorwärtslaufen läuft das Bild auseinander –, ist Körperbewegung. Zusätzlich wird das Wippen der Waffe gemessen (außer direkt nach einem Schuss, da wackelt sie vom Rückstoß).
-4. **Richtung:** Aus Drehung und Bewegung gemeinsam (Essential-Matrix) ergibt sich, ob du seitlich (A/D), vor/zurück (W/S), diagonal oder im Sprung geschossen hast.
+2. **Eigener Schuss nur bei fallender Munition:** Der Coach liest die Munitionsanzeige (eigene Ziffernerkennung) und zählt einen Knall nur dann als deinen Schuss, wenn die Munition genau dann sinkt. Ein Sprung um 3 Patronen bestätigt höchstens 3 Knalle. Steigt die Zahl (6 → 12), war das **Nachladen**, kein Schuss. Ein großer Sprung ist ein Waffenwechsel. Gegner, Teammates und Utility fallen raus, weil sich deine Munition dabei nicht ändert. Jeder Schuss braucht seine eigene Bestätigung; ein erkannter Schuss macht vorher abgelehnte Geräusche nicht nachträglich zur Salve. Ist die Anzeige im Video kaum lesbar (unter 20 % der Messpunkte), gibt der Coach keine Schussquote aus.
+3. **Maus oder Körper?** Getrackte Bildpunkte werden über das Sichtfeld in Blickrichtungen umgerechnet. Eine reine Kameradrehung bewegt alle Richtungen gleich, egal wie weit ein Objekt entfernt ist. Was diese Drehung nicht erklärt (nahe Objekte ziehen schneller vorbei als ferne, beim Vorwärtslaufen läuft das Bild auseinander), ist Körperbewegung. Gezählt wird das nur, wenn ganze Bildregionen es zeigen; einzelne falsch verfolgte Punkte an Kanten reichen nicht.
+4. **So nah am Schuss wie möglich:** Es entscheidet allein das letzte Bildpaar vor dem Schuss (bei 60 fps die letzten ~17 ms, höchstens 90 ms vor dem Knall). Ältere Frames werden nur genutzt, um anzuzeigen, wie viele Millisekunden vor dem Schuss du gestoppt hast. Ein sauberer Counter-Strafe 70 ms vor dem Schuss zählt also als „stehend“.
+5. **Richtung:** Aus Drehung und Bewegung gemeinsam (Essential-Matrix, gemittelt über bis zu fünf Bildpaare) ergibt sich, ob du seitlich (A/D), vor/zurück (W/S), diagonal oder im Sprung geschossen hast.
 
 Ein Flick direkt vor dem Schuss zählt deshalb **nicht** als Fehler, Laufen, Gehen, Abbremsen und Springen schon.
 
 **Der Report zeigt:**
 
 - den Anteil der eigenen Schüsse in Bewegung, zusätzlich nur für den ersten Schuss jedes Duells,
+- erkanntes Nachladen, die Munition vor und nach jedem Schuss und den typischen Abstand zwischen Stopp und Schuss,
 - Bewegungsrichtung und Schussart (Tap, Burst, Spray), inklusive Sprays, die du in Bewegung begonnen hast,
 - eine Galerie aller eigenen Schüsse mit Vorschaubild kurz vor dem Schuss, filterbar und mit einem Klick im Video abspielbar,
-- deinen Verlauf über alle analysierten Matches als Diagramm und als Vergleich mit der letzten Analyse,
-- nach der Kalibrierung eine Einschätzung mit passenden Drills, etwa „Schüsse in Bewegung“ oder „Schüsse im Sprung“, mit Tipps je nach Richtung.
+- deinen Verlauf über alle analysierten Matches,
+- **erst nach bestandener Prüfung** (siehe unten) eine Einschätzung mit Drills, etwa „Schüsse in Bewegung“ oder „Schüsse im Sprung“. Bis dahin sind alle Zahlen als **experimentell** markiert und der Coach fällt kein Urteil.
+
+### Auflösung, gestrecktes Bild und schwarze Balken
+
+Valorant muss nicht in 16:9 laufen. Bei 1920×1324, 1280×1024 und ähnlichen Formaten macht der Coach Folgendes:
+
+- Das Bild wird **nicht** auf 16:9 gestaucht. Die Messung arbeitet im Seitenverhältnis der Aufnahme. Gestaucht würde eine reine Mausdrehung wie Laufen aussehen.
+- Schwarze Balken (Letterbox/Pillarbox) werden erkannt und abgeschnitten.
+- HUD-Bereiche werden auf das Seitenverhältnis umgerechnet; Waffenmodell und Munitionsanzeige werden ohnehin pro Video gesucht.
+- Das **Sichtfeld** wird aus den Mausdrehungen im Video geschätzt, weil es bei anderen Formaten nicht 103° horizontal sein muss. Wird kein eindeutiger Wert gefunden, gilt der Wert aus der Kalibrierung bzw. `COACH_HFOV_DEG`.
+
+Die Monitorfrequenz (z.B. 180 Hz) spielt keine Rolle, nur die Bildrate der Aufnahme. 60 fps sind ideal, 30 fps gehen auch.
 
 ### HUD wird automatisch erkannt
 
-Welche Bildbereiche bei deinen Schüssen zucken, findet der Coach pro Video selbst: Er vergleicht über viele Schussgeräusche, welche Stellen direkt nach dem Knall sprunghaft reagieren. So funktioniert die Erkennung auch mit anderer HUD-Skalierung, Auflösung oder Linkshänder-Waffenmodell. Im Report kannst du unter „HUD automatisch erkannt“ ansehen, was gefunden wurde (rot = reagiert auf Schüsse, grün = Bereich für die Bewegungsmessung). Sind zu wenige eigene Schüsse im Video (etwa unter einem Drittel der Geräusche), gelten die eingestellten Kästen.
+Welche Bildbereiche bei deinen Schüssen zucken und wo die Munitionszahl steht, findet der Coach pro Video selbst: Er sucht Zahlen, die bei Schussgeräuschen um 1–3 sinken. So funktioniert die Erkennung auch mit anderer HUD-Skalierung, Auflösung oder Linkshänder-Waffenmodell. Im Report kannst du unter „HUD automatisch erkannt“ ansehen, was gefunden wurde: rot reagiert auf Schüsse, grün ist der Bereich für die Bewegungsmessung, und neben dem Munitionskasten steht die gelesene Zahl.
 
-### Kalibrieren (ca. 10 Minuten, einmalig)
+### HUD und Munition prüfen (zuerst machen)
 
-Ohne Kalibrierung arbeitet der Coach mit Standardschwellen und gibt nur Zahlen aus, kein Urteil. Mit vier kurzen Range-Clips passt er die Schwellen an deine Aufnahme an (Auflösung, Bildrate, HUD) und zeigt dir, wie zuverlässig die Messung bei dir ist.
+```bash
+python -m coach hud-check mein_match.mp4 --time 30
+```
+
+Das erzeugt `hud-check.jpg` mit den Bereichen, die auch die Analyse verwendet, und gibt Auflösung, Sichtfeld und die gelesene Munition aus. **Steht dort „Munition: nicht lesbar“ oder eine falsche Zahl, kann der Coach deine eigenen Schüsse nicht bestätigen.** Dann den Munitionskasten in der `.env` setzen, z.B. `COACH_AUTO_HUD=false` und `COACH_AMMO_ROI=0.58,0.90,0.76,0.99` (normierte Koordinaten x0,y0,x1,y1).
+
+### Kalibrieren und prüfen (ca. 15 Minuten, einmalig)
+
+Ohne Kalibrierung arbeitet der Coach mit Standardschwellen. Die Kalibrierung passt die Schwellen an deine Aufnahme an (Auflösung, Bildrate, HUD). Die anschließende Prüfung an **neuen** Clips zeigt, ob die Schwellen auch auf Aufnahmen funktionieren, die nicht zum Einstellen benutzt wurden. Erst dann erscheinen Urteile und Drills.
 
 Nimm in der Range mit deinen normalen Aufnahme-Einstellungen je einen Clip von 30–60 Sekunden auf, mit Blick auf eine Szene mit Struktur (keine leere Wand). Gib in jedem Clip mindestens 10 einzelne Schüsse ab:
 
@@ -57,24 +78,22 @@ Nimm in der Range mit deinen normalen Aufnahme-Einstellungen je einen Clip von 3
 | Counter-Strafe | Laufen, Gegentaste antippen, im Stillstand schießen, weiterlaufen |
 | Flick | Stillstehen, Maus schnell zu einem Ziel reißen, schießen |
 
-**Im Browser:** Tab „Kalibrierung“ öffnen, die Clips in die vier Felder ziehen, „Kalibrieren“ klicken. Die Seite zeigt danach pro Clip-Art, wie viele Schüsse richtig erkannt wurden.
+**Die Kalibrierung gilt nur, wenn sie besteht.** Bedingungen pro Clip-Art: mindestens 8 messbare Schüsse, mindestens 85 % über die Munition bestätigt und 85 % richtig eingeordnet, höchstens 30 % „unklar“; Stehen und Laufen müssen sich zu mindestens 90 % trennen lassen. Fällt sie durch, nennt der Coach die Gründe und arbeitet weiter mit Standardschwellen. Denselben Clip als „stehend“ und „laufend“ einzureichen wird abgelehnt.
+
+**Im Browser:** Tab „Kalibrierung“ öffnen, die Clips in die Felder ziehen, „Kalibrieren“ klicken. Nach bestandener Kalibrierung erscheint das Formular „Prüfen“ für die zweite Runde.
 
 **Oder per Kommandozeile:**
 
 ```bash
+# 1. Kalibrieren
 python -m coach calibrate --still stehend.mp4 --moving laufend.mp4 \
   --counter-strafe counterstrafe.mp4 --flick flick.mp4
+# 2. Neue Clips aufnehmen (andere Stelle in der Range) und prüfen
+python -m coach validate --still stehend2.mp4 --moving laufend2.mp4 \
+  --counter-strafe counterstrafe2.mp4
 ```
 
-Das Ergebnis landet in `data/calibration.json` und wird bei jeder Analyse automatisch verwendet. Liegt ein Wert deutlich unter 100 %, prüfe zuerst die HUD-Bereiche.
-
-### HUD-Bereiche prüfen
-
-```bash
-python -m coach hud-check mein_match.mp4 --time 30
-```
-
-Das erzeugt `hud-check.jpg` mit den Bereichen, die auch die Analyse verwenden würde, inklusive automatischer Erkennung. Willst du feste Kästen erzwingen, setze `COACH_AUTO_HUD=false` und in der `.env` z.B. `COACH_WEAPON_ROI=0.58,0.55,0.98,0.90` oder `COACH_AMMO_ROI=0.58,0.90,0.76,0.99` (normierte Koordinaten x0,y0,x1,y1).
+Das Ergebnis landet in `data/calibration.json` und wird bei jeder Analyse verwendet, aber nur für Videos im selben Seitenverhältnis wie die Range-Clips. Wechselst du z.B. von 1920×1080 auf 1920×1324, gilt die alte Kalibrierung nicht mehr und der Report ist wieder experimentell. Clips, die schon zum Kalibrieren benutzt wurden, nimmt die Prüfung nicht an. Nach einer neuen Kalibrierung ist eine neue Prüfung nötig.
 
 ### Vergleich mit Pro-POVs
 
@@ -84,14 +103,15 @@ Dieselbe Messung lässt sich auf eigene und Pro-Aufnahmen anwenden:
 python -m coach measure-motion mein_match.mp4 pro_pov.mp4 [--events]
 ```
 
-Für einen fairen Vergleich sollten Auflösung, Bildrate und Tonmischung ähnlich sein. Die App liefert keine vorgefertigten Pro-Grenzwerte.
+Für einen fairen Vergleich sollten Auflösung, Bildrate und Tonmischung ähnlich sein. Die App liefert keine vorgefertigten Pro-Grenzwerte. Pro-POVs zeigen oft eine andere Munitionsanzeige oder gar keine; dann bleibt die Schussquote leer.
 
 ### Grenzen
 
 - Die Messung braucht synchronen Spielton. Ohne Ton keine Schüsse.
+- Die Ziffernerkennung wurde mit allgemeinen Schriftarten trainiert, nicht mit Screenshots aus Valorant. Ob sie dein HUD liest, zeigt `hud-check`.
 - Rauch, Blitze und sehr dunkle Szenen ohne Struktur lassen sich nicht messen und erscheinen als „unklar“.
-- Am höchsten Punkt eines Sprungs bewegt sich das Bild kaum – solche Schüsse werden oft nicht als Sprung erkannt.
-- Die Tests prüfen die Messung an gerenderten 3D-Szenen mit bekannter Bewegung. Wie gut sie bei deinen Aufnahmen trifft, zeigt die Kalibrierung.
+- Am höchsten Punkt eines Sprungs bewegt sich das Bild kaum. Solche Schüsse werden oft nicht als Sprung erkannt.
+- Die Tests prüfen die Messung an gerenderten 3D-Szenen mit bekannter Bewegung, Munition und Auflösung. Wie gut sie bei deinen Aufnahmen trifft, zeigen Kalibrierung und Prüfung.
 
 ## Experimentelle Szenenreferenzen
 
@@ -162,7 +182,7 @@ Docker Compose stellt den gemeinsamen Datenordner für das Training und die App 
 
 ## Hinweise zur Analyse
 
-- Nimm in 16:9 mit Spielton und Standard-HUD auf. Killfeed und Ton helfen dem Coach, Schlüsselszenen zu finden. Vermeide Overlays über Minimap und Killfeed.
+- Nimm mit Spielton und Standard-HUD auf (jede Auflösung, auch gestreckt). Killfeed und Ton helfen dem Coach, Schlüsselszenen zu finden. Vermeide Overlays über Minimap und Killfeed.
 - Die Analyse verwendet Schussgeräusche aus dem Ton, Waffenmodell, Munitionsanzeige und die Bewegung im Bild. Karte und Agent kannst du im Upload angeben. Runden, eigene Tode, Utility und Minimap-Position werden derzeit nicht erkannt.
 
 ## Konfiguration

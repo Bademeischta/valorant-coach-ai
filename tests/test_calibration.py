@@ -5,24 +5,47 @@ import sys
 import cv2
 import pytest
 
-from coach.calibration import CalibrationError, band, best_split, calibrate, format_report, quiet_times
+from coach.calibration import (
+    CalibrationError,
+    band,
+    best_split,
+    calibrate,
+    format_report,
+    format_validation,
+    save_calibration,
+    validate,
+)
 from coach.config import Settings
-from coach.video.shots import load_thresholds
+from coach.video.shots import load_calibration, load_thresholds
 from tests import synth_pov as sp
 
-SHOTS = [1.0, 1.6, 2.2, 2.8, 3.4, 4.0]
+SHOTS = [round(1.0 + 0.55 * k, 2) for k in range(10)]
+def _render_set(directory, offset=0.0):
+    shots = [round(s + offset, 2) for s in SHOTS]
+    motions = {
+        "still": sp.still(x=offset),
+        "moving": sp.strafe(),
+        # Anlauf 0,3 s, Stopp 0,12 s vor dem Schuss – der Anlauf beginnt erst nach dem vorigen Schuss
+        "counter_strafe": sp.counter_strafe_before(shots, run=0.3),
+        "flick": sp.flick_before(shots),
+    }
+    return {label: [sp.render(sp.Scenario(shots[-1] + 0.7, fn, own_shots=shots), directory / f"{label}.mp4")]
+            for label, fn in motions.items()}
 
 
 @pytest.fixture(scope="module")
 def range_clips(tmp_path_factory):
-    d = tmp_path_factory.mktemp("range")
-    motions = {
-        "still": sp.still(),
-        "moving": sp.strafe(),
-        "counter_strafe": sp.counter_strafe_before(SHOTS),
-        "flick": sp.flick_before(SHOTS),
-    }
-    return {label: [sp.render(sp.Scenario(4.6, fn, own_shots=SHOTS), d / f"{label}.mp4")] for label, fn in motions.items()}
+    return _render_set(tmp_path_factory.mktemp("range"))
+
+
+@pytest.fixture(scope="module")
+def validation_clips(tmp_path_factory):
+    # Andere Aufnahmen: andere Schusszeiten, andere Position
+    return _render_set(tmp_path_factory.mktemp("range2"), offset=0.13)
+
+
+def _settings(tmp_path):
+    return Settings(data_dir=tmp_path / "data", _env_file=None)
 
 
 def test_best_split_and_band():
@@ -30,31 +53,61 @@ def test_best_split_and_band():
     assert 3 < t < 10 and acc == 1.0
     still_t, moving_t, acc = band([40, 50, 60, 70], [0.5, 1.0, 2.0, 3.0])
     assert acc == 1.0 and still_t < moving_t < 40 and still_t >= 3.0
-    # Überlappende Klassen → eine einzige Schwelle
     still_t, moving_t, _ = band([5, 6, 20], [4, 7, 8])
     assert still_t == moving_t
     with pytest.raises(CalibrationError):
         best_split([], [1.0])
 
 
-def test_quiet_times_keep_distance_from_shots():
-    quiet = quiet_times([1.0, 2.0], duration=4.0, count=5)
-    assert len(quiet) == 5
-    assert all(abs(q - 1.0) >= 0.5 and abs(q - 2.0) >= 0.5 for q in quiet)
-
-
-def test_calibration_separates_range_clips(range_clips, tmp_path):
-    result = calibrate(range_clips, Settings(data_dir=tmp_path, _env_file=None))
+def test_calibration_passes_on_clean_range_clips(range_clips, tmp_path):
+    result = calibrate(range_clips, _settings(tmp_path))
+    assert result["passed"] is True and result["failures"] == []
     thr = result["thresholds"]
     assert thr["still_translation_dps"] <= thr["moving_translation_dps"] < 40
-    assert thr["own_shot_score"] > 1.2
     for label, row in result["report"]["per_label"].items():
         assert row["shots"] == len(SHOTS), label
-        assert row["own_detected"] == 1.0, label
+        assert row["own_detected"] == 1.0, label  # jede Kugel per Munition bestätigt
         assert row["correct"] == 1.0, label
-    assert result["report"]["warnings"] == []
-    text = format_report(result)
-    assert "Counter-Strafe" in text and "100 %" in text
+    assert result["hfov_deg"] == pytest.approx(103, abs=2)  # aus dem Flick-Clip geschätzt
+    assert result["aspect"] == pytest.approx(16 / 9, abs=0.01)  # gilt nur für Videos im selben Format
+    assert "BESTANDEN" in format_report(result)
+
+
+def test_calibration_is_active_but_not_validated_until_checked(range_clips, validation_clips, tmp_path):
+    settings = _settings(tmp_path)
+    save_calibration(calibrate(range_clips, settings), settings.calibration_path)
+    state = load_calibration(settings.calibration_path)
+    assert state.calibrated and not state.validated and "separaten" in state.reason
+
+    # Prüfung mit denselben Clips ist nicht erlaubt …
+    with pytest.raises(CalibrationError, match="schon zum Kalibrieren"):
+        validate(range_clips, settings)
+    # … mit neuen Aufnahmen schon
+    validation = validate(validation_clips, settings)
+    assert validation["passed"], validation["failures"]
+    assert "BESTANDEN" in format_validation(validation)
+    state = load_calibration(settings.calibration_path)
+    assert state.calibrated and state.validated and state.reason is None
+
+
+def test_failed_validation_keeps_verdicts_locked(range_clips, tmp_path):
+    settings = _settings(tmp_path)
+    save_calibration(calibrate(range_clips, settings), settings.calibration_path)
+    # "Laufend" ist in Wahrheit ein Stand-Clip → Prüfung fällt durch
+    wrong = {"still": [sp.render(sp.Scenario(6.6, sp.still(x=0.2), own_shots=SHOTS), tmp_path / "a.mp4")],
+             "moving": [sp.render(sp.Scenario(6.6, sp.still(x=0.4), own_shots=SHOTS), tmp_path / "b.mp4")]}
+    validation = validate(wrong, settings)
+    assert not validation["passed"] and any("Im Laufen" in f for f in validation["failures"])
+    state = load_calibration(settings.calibration_path)
+    assert state.calibrated and not state.validated
+
+
+def test_old_calibration_files_are_ignored(tmp_path):
+    path = tmp_path / "calibration.json"
+    path.write_text(json.dumps({"version": 1, "thresholds": {"moving_translation_dps": 99}}), encoding="utf-8")
+    state = load_calibration(path)
+    assert not state.calibrated and "älteren Version" in state.reason
+    assert load_thresholds(path) == (load_thresholds(tmp_path / "missing.json")[0], False)
 
 
 def test_calibrate_cli_writes_file_used_by_analysis(range_clips, tmp_path):
@@ -63,23 +116,27 @@ def test_calibrate_cli_writes_file_used_by_analysis(range_clips, tmp_path):
         [sys.executable, "-m", "coach", "calibrate",
          "--still", str(range_clips["still"][0]), "--moving", str(range_clips["moving"][0]),
          "--counter-strafe", str(range_clips["counter_strafe"][0]), "--output", str(out)],
-        capture_output=True, text=True, check=True,
+        capture_output=True, text=True,
     )
-    assert "Kalibrierung abgeschlossen" in proc.stdout
-    thresholds, calibrated = load_thresholds(out)
-    assert calibrated and thresholds.moving_translation_dps == json.loads(out.read_text())["thresholds"]["moving_translation_dps"]
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "BESTANDEN" in proc.stdout
+    thresholds, active = load_thresholds(out)
+    assert active and thresholds.moving_translation_dps == json.loads(out.read_text())["thresholds"]["moving_translation_dps"]
 
 
 def test_calibration_requires_still_and_moving(range_clips, tmp_path):
     with pytest.raises(CalibrationError, match="--moving"):
-        calibrate({"still": range_clips["still"]}, Settings(data_dir=tmp_path, _env_file=None))
+        calibrate({"still": range_clips["still"]}, _settings(tmp_path))
 
 
-def test_hud_check_draws_regions(range_clips, tmp_path):
+def test_hud_check_draws_regions_and_reads_ammo(range_clips, tmp_path):
     out = tmp_path / "check.jpg"
-    subprocess.run(
-        [sys.executable, "-m", "coach", "hud-check", str(range_clips["still"][0]), "--time", "1.0", "--out", str(out)],
-        check=True, capture_output=True,
+    proc = subprocess.run(
+        [sys.executable, "-m", "coach", "hud-check", str(range_clips["still"][0]), "--time", "1.2", "--out", str(out)],
+        check=True, capture_output=True, text=True,
     )
     img = cv2.imread(str(out))
     assert img is not None and img.shape[:2] == (sp.H, sp.W)
+    assert "Munitionsanzeige: auto" in proc.stdout
+    expected = sp.Scenario(SHOTS[-1] + 0.7, sp.still(), own_shots=SHOTS).ammo_at(1.2)
+    assert f"Munition bei 1.2 s gelesen: {expected}" in proc.stdout

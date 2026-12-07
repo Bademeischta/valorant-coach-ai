@@ -291,3 +291,9 @@ code { background: var(--bg-2); border: 1px solid var(--line); border-radius: 4p
 .cal-table th { color: var(--muted); font-weight: 600; }
 .good-text { color: var(--teal); } .warn-text { color: var(--amber); } .bad-text { color: var(--red); }
 @media (max-width: 1000px) { .cal-slots { grid-template-columns: 1fr; } }
+
+/* ---------- Prüfschritte ---------- */
+.steps { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 6px; }
+.steps li.done { color: var(--teal); }
+.fail-list { margin: 8px 0; padding-left: 18px; color: var(--red); font-size: .85rem; }
+.setup-list { margin: 6px 0 10px; padding-left: 18px; }

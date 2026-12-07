@@ -13,7 +13,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from coach.calibration import CalibrationError, calibrate, save_calibration
+from coach.calibration import CalibrationError, calibrate, save_calibration, validate
 from coach.pipeline import AnalysisError, Analyzer
 from coach.video.probe import VideoError
 
@@ -172,6 +172,7 @@ class JobStore:
                 "moving_ratio": summary["moving_ratio"],
                 "measured": summary.get("measured", 0),
                 "calibrated": bool(summary.get("calibrated")),
+                "validated": bool(summary.get("validated")),
             })
             if len(out) >= limit:
                 break
@@ -210,7 +211,7 @@ class JobRunner:
         self.store.update(job_id, status="processing", stage="Starte …", started_at=time.time())
         try:
             analyzer: Analyzer = self.analyzer_factory()
-            if job["kind"] == "calibration":
+            if job["kind"] in ("calibration", "validation"):
                 summary = self._calibrate(job_id, job, analyzer)
                 self.store.update(job_id, status="done", progress=1.0, stage="Fertig", summary=summary,
                                   finished_at=time.time())
@@ -241,6 +242,7 @@ class JobRunner:
                     "measured": shots.get("measured"),
                     "own_shots": shots.get("own_shots"),
                     "calibrated": shots.get("calibrated"),
+                    "validated": shots.get("validated"),
                 }
             elif job["kind"] == "pro_ingest":
                 result = analyzer.ingest_pro(
@@ -263,17 +265,15 @@ class JobRunner:
         directory = self.store.dir(job_id)
         clips = {label: [directory / name for name in names] for label, names in (job.get("clips") or {}).items()}
         try:
-            result = calibrate(clips, analyzer.settings, progress=self._progress(job_id))
-            save_calibration(result, analyzer.settings.calibration_path)
+            if job["kind"] == "validation":
+                result = validate(clips, analyzer.settings, progress=self._progress(job_id))
+            else:
+                result = calibrate(clips, analyzer.settings, progress=self._progress(job_id))
+                save_calibration(result, analyzer.settings.calibration_path)
             (directory / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
         finally:
             # Die Range-Clips werden nach der Auswertung nicht mehr gebraucht
             for paths in clips.values():
                 for path in paths:
                     path.unlink(missing_ok=True)
-        report = result["report"]
-        return {
-            "translation_accuracy": report["translation"]["accuracy"],
-            "own_accuracy": report["own_shot"]["accuracy"],
-            "warnings": len(report["warnings"]),
-        }
+        return {"passed": result["passed"], "failures": len(result["failures"])}

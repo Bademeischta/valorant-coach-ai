@@ -12,23 +12,20 @@ from coach.video.probe import probe_video
 from coach.video.shots import (
     Camera,
     Thresholds,
-    analyze_shots,
     classify_movement,
     fit_rotation,
+    load_calibration,
     load_thresholds,
     residual_angles,
     rotation_angle,
+    viewmodel_speed,
 )
 from tests import synth_pov as sp
-from tests.conftest import POV_SHOTS
+from tests.conftest import POV_SHOTS, shot_events
 
 
 def _analyze(video, times, thresholds=None):
-    s = Settings(_env_file=None)
-    return analyze_shots(
-        probe_video(video), times, weapon_roi=s.weapon_roi, ammo_roi=s.ammo_roi,
-        minimap_roi=s.minimap_roi, killfeed_roi=s.killfeed_roi, thresholds=thresholds,
-    )
+    return shot_events(video, times, thresholds=thresholds)
 
 
 # --------------------------------------------------------------------- Geometrie
@@ -65,9 +62,14 @@ def test_load_thresholds_falls_back_to_defaults(tmp_path):
     broken.write_text("{nope", encoding="utf-8")
     assert load_thresholds(broken) == (Thresholds(), False)
     good = tmp_path / "calibration.json"
-    good.write_text(json.dumps({"thresholds": {"moving_translation_dps": 20.0, "unknown_key": 1}}), encoding="utf-8")
+    good.write_text(json.dumps({"version": 2, "passed": True,
+                                "thresholds": {"moving_translation_dps": 20.0, "unknown_key": 1}}), encoding="utf-8")
     thr, calibrated = load_thresholds(good)
     assert calibrated and thr.moving_translation_dps == 20.0 and thr.flick_dps == Thresholds().flick_dps
+    failed = tmp_path / "failed.json"
+    failed.write_text(json.dumps({"version": 2, "passed": False, "failures": ["x"],
+                                  "thresholds": {"moving_translation_dps": 20.0}}), encoding="utf-8")
+    assert load_thresholds(failed) == (Thresholds(), False)
 
 
 # ------------------------------------------------------------ Gerenderte POV
@@ -117,19 +119,22 @@ def test_metrics_and_coaching_from_pov(pov_video, tmp_path):
     assert metrics["flicks"] == 1
     assert [e["time"] for e in metrics["events"]] == sorted(e["time"] for e in metrics["events"])
 
-    # Unkalibriert: Zahlen ja, Urteil nein
+    # Nicht geprüft: Zahlen ja, Urteil nein (auch wenn kalibriert)
     report = summarize(metrics, [])
-    assert "unkalibriert" in report.headline and not report.weaknesses
+    assert report.headline.startswith("Experimentell") and not report.weaknesses
+    report = summarize({**metrics, "calibrated": True, "measured": 10, "moving": 4, "still": 6, "moving_ratio": 0.4}, [])
+    assert report.headline.startswith("Experimentell") and not report.weaknesses and not report.training_plan
 
-    # Kalibriert, genug Schüsse und hoher Anteil → Schwäche + Drills
-    calibrated = {**metrics, "calibrated": True, "measured": 10, "moving": 4, "still": 6, "moving_ratio": 0.4}
+    # Kalibriert UND an separaten Aufnahmen geprüft, genug Schüsse, hoher Anteil → Schwäche + Drills
+    validated = {**metrics, "calibrated": True, "validated": True, "measured": 10, "moving": 4, "still": 6,
+                 "moving_ratio": 0.4}
     moments = [{"index": 0, "start": 2.5, "end": 4.0}, {"index": 1, "start": 0.0, "end": 2.0}]
-    report = summarize(calibrated, moments)
+    report = summarize(validated, moments)
     assert report.weaknesses[0].title == "Schüsse in Bewegung"
     assert report.weaknesses[0].evidence_moments == [0]
     assert report.training_plan and report.next_match_focus
 
-    clean = {**calibrated, "moving": 0, "still": 10, "moving_ratio": 0.0}
+    clean = {**validated, "moving": 0, "still": 10, "moving_ratio": 0.0}
     report = summarize(clean, moments)
     assert report.strengths and not report.weaknesses
 
@@ -137,12 +142,13 @@ def test_metrics_and_coaching_from_pov(pov_video, tmp_path):
 def test_local_analysis_end_to_end_with_calibration(pov_video, tmp_path):
     settings = Settings(data_dir=tmp_path / "data", llm_concurrency=2, _env_file=None)
     settings.data_dir.mkdir(parents=True)
-    settings.calibration_path.write_text(json.dumps({"thresholds": Thresholds().to_dict()}), encoding="utf-8")
+    settings.calibration_path.write_text(
+        json.dumps({"version": 2, "passed": True, "thresholds": Thresholds().to_dict()}), encoding="utf-8")
     result = Analyzer(settings).analyze(pov_video, tmp_path / "job")
     shots = result["metrics"]["shots"]
-    assert shots["calibrated"] is True and shots["own_shots"] == 6
-    assert result["report"]["headline"].endswith("in Bewegung")
-    # Nur 6 gemessene Schüsse → noch kein Urteil
+    assert shots["calibrated"] is True and shots["validated"] is False and shots["own_shots"] == 6
+    assert shots["experimental"] is True
+    assert result["report"]["headline"].startswith("Experimentell")
     assert result["report"]["weaknesses"] == []
 
 
@@ -151,3 +157,25 @@ def test_counter_strafe_stop_shortly_before_shot_counts_as_still(tmp_path):
     video = sp.render(sp.Scenario(2.0, sp.counter_strafe_before(shots, stop_before=0.10), own_shots=shots), tmp_path / "cs.mp4")
     event = _analyze(video, shots)[0]
     assert event["movement"] == "still" and event["own"] is True
+
+
+def test_viewmodel_speed_has_no_offset_for_odd_crop_sizes():
+    # 1920×1324 ergibt z.B. einen 129 px hohen Waffenausschnitt; phaseCorrelate meldete dort 0,5 px
+    # Verschiebung zwischen identischen Bildern → Stehen sah wie Waffen-Wippen aus.
+    rng = np.random.default_rng(3)
+    for shape in [(129, 160), (131, 157), (97, 203), (128, 160)]:
+        img = rng.integers(0, 255, shape).astype(np.uint8)
+        assert viewmodel_speed(img, img, 1 / 30) < 1e-6, shape
+        assert viewmodel_speed(img, np.roll(img, 3, axis=1), 1 / 30) > 0.3, shape
+
+
+def test_calibration_only_applies_to_same_aspect_ratio(tmp_path):
+    path = tmp_path / "calibration.json"
+    path.write_text(json.dumps({"version": 2, "passed": True, "aspect": 1.778, "validation": {"passed": True},
+                                "thresholds": Thresholds(moving_bob=0.06, still_bob=0.04).to_dict()}), encoding="utf-8")
+    state = load_calibration(path)
+    assert state.calibrated and state.validated and state.aspect == pytest.approx(1.778)
+    assert state.for_aspect(1.77) is state
+    other = state.for_aspect(1920 / 1324)
+    assert not other.calibrated and not other.validated and other.thresholds == Thresholds()
+    assert "1.78:1" in other.reason and "1.45:1" in other.reason

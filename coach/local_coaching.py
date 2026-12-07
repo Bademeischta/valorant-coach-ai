@@ -78,9 +78,13 @@ def summarize(shots: dict, moments: list[dict] | None = None, history: list[dict
         "no_audio": "Die Aufnahme hat keine Tonspur. Ohne Schussgeräusche lassen sich keine Schüsse finden.",
         "no_candidates": "In der Tonspur wurden keine schussähnlichen Geräusche gefunden.",
         "no_own_shots": (
-            f"Bei {shots['candidates']} Schussgeräuschen war kein eigener Schuss erkennbar. Wahrscheinlich "
-            "passen Waffen- oder Munitionsbereich nicht zu deinem HUD – prüfe das mit "
-            "`python -m coach hud-check video.mp4` (die automatische Erkennung braucht genug eigene Schüsse)."
+            f"Bei {shots['candidates']} Schussgeräuschen ist die Munition nie passend gesunken – kein eigener Schuss "
+            "bestätigt. Prüfe mit `python -m coach hud-check video.mp4`, ob die Munitionsanzeige gelesen wird."
+        ),
+        "ammo_unreadable": (
+            f"Die Munitionsanzeige ließ sich bei {shots['candidates']} Schussgeräuschen nicht lesen. Ohne sie kann der Coach "
+            "eigene Schüsse nicht von Gegnerschüssen und Nachladen unterscheiden und zählt deshalb nichts. Prüfe mit "
+            "`python -m coach hud-check video.mp4`, wo die Anzeige gesucht wird."
         ),
         "unmeasurable": (
             f"{shots['own_shots']} eigene Schüsse gefunden, aber bei keinem ließ sich die Bewegung davor "
@@ -129,11 +133,21 @@ def summarize(shots: dict, moments: list[dict] | None = None, history: list[dict
     focus: list[str] = []
     events = shots.get("events", [])
 
-    if not shots["calibrated"]:
-        parts.append(
-            "Die Schwellen sind noch nicht auf deine Aufnahmen kalibriert, deshalb gibt es hier noch kein Urteil. "
-            "Kalibriere einmalig mit vier kurzen Range-Clips – direkt im Browser unter „Kalibrierung“."
-        )
+    if shots.get("reload_sounds"):
+        parts.append(f"{_n(shots['reload_sounds'], 'Geräusch beim Nachladen wurde', 'Geräusche beim Nachladen wurden')} "
+                     "erkannt und nicht als Schuss gezählt.")
+    if shots.get("median_stop_ms") is not None:
+        parts.append(f"Bei gestoppten Schüssen lag der Stopp im Mittel {shots['median_stop_ms']} ms vor dem Schuss.")
+
+    validated = shots.get("validated", False)
+    if not validated:
+        if not shots["calibrated"]:
+            step = ("Kalibriere einmalig mit vier kurzen Range-Clips und prüfe danach mit neuen Aufnahmen – "
+                    "beides im Browser unter „Kalibrierung“.")
+        else:
+            step = ("Die Kalibrierung ist bestanden, aber noch nicht an separaten Aufnahmen geprüft. Lade unter "
+                    "„Kalibrierung“ neue Range-Clips zur Prüfung hoch.")
+        parts.append(f"Experimentell: Diese Messung ist noch nicht an deinen Aufnahmen bestätigt, deshalb gibt es kein Urteil. {step}")
     elif measured < MIN_MEASURED:
         parts.append(f"Für ein Urteil braucht es mindestens {MIN_MEASURED} gemessene Schüsse.")
     elif ratio >= MOVING_RATIO_WEAKNESS:
@@ -171,7 +185,7 @@ def summarize(shots: dict, moments: list[dict] | None = None, history: list[dict
         drills = [COUNTER_STRAFE_DRILLS[0]]
         focus = ["Erst stoppen, dann schießen"]
 
-    if shots["calibrated"] and measured >= MIN_MEASURED:
+    if validated and measured >= MIN_MEASURED:
         jumps = directions.get("vertical", 0)
         if jumps >= 2:
             weaknesses.append(schemas.Weakness(
@@ -192,8 +206,8 @@ def summarize(shots: dict, moments: list[dict] | None = None, history: list[dict
             focus = ["Erst landen, dann schießen"]
 
     headline = f"{_pct(ratio)} deiner Schüsse in Bewegung"
-    if not shots["calibrated"]:
-        headline += " (unkalibriert)"
+    if not validated:
+        headline = f"Experimentell: {headline}"
     return schemas.CoachingReport(
         headline=headline,
         summary=" ".join(parts),
@@ -223,8 +237,8 @@ def progress_note(shots: dict, history: list[dict]) -> str:
     else:
         trend = "etwa gleich geblieben."
     note = f"Letzte Analyse ({last.get('date', 'vorher')}): {_pct(before)} in Bewegung, jetzt {_pct(now)} – {trend}"
-    if bool(last.get("calibrated")) != bool(shots.get("calibrated")):
-        note += " (Achtung: Eine der beiden Analysen war nicht kalibriert, der Vergleich ist nur grob.)"
+    if bool(last.get("validated")) != bool(shots.get("validated")) or not shots.get("validated"):
+        note += " (Experimentell: Mindestens eine der beiden Messungen ist nicht geprüft, der Vergleich ist nur grob.)"
     if len(previous) >= 2:
         series = " → ".join(_pct(h["moving_ratio"]) for h in previous[-4:]) + f" → {_pct(now)}"
         note += f" Verlauf: {series}."

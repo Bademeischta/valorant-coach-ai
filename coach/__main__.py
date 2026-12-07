@@ -57,16 +57,16 @@ def cmd_measure_motion(args: argparse.Namespace) -> None:
     from coach.video.audio import analyze_audio
     from coach.video.metrics import shot_metrics
     from coach.video.probe import VideoError, probe_video
-    from coach.video.shots import load_thresholds
+    from coach.video.shots import load_calibration
 
     settings = get_settings()
-    thresholds, calibrated = load_thresholds(settings.calibration_path)
+    calibration = load_calibration(settings.calibration_path)
     results = []
     for path in args.videos:
         try:
             info = probe_video(path)
             candidates = analyze_audio(path).shot_candidates(settings.max_shot_candidates) if info.has_audio else []
-            metrics = shot_metrics(info, candidates, settings, thresholds, calibrated)
+            metrics = shot_metrics(info, candidates, settings, calibration)
         except VideoError as e:
             raise SystemExit(f"Messung fehlgeschlagen: {e}") from e
         if not args.events:
@@ -75,23 +75,40 @@ def cmd_measure_motion(args: argparse.Namespace) -> None:
     print(json.dumps(results, ensure_ascii=False, indent=2))
 
 
+def _labeled_clips(args: argparse.Namespace) -> dict:
+    clips = {"still": args.still or [], "moving": args.moving or [],
+             "counter_strafe": args.counter_strafe or [], "flick": args.flick or []}
+    return {k: v for k, v in clips.items() if v}
+
+
 def cmd_calibrate(args: argparse.Namespace) -> None:
     from coach.calibration import CalibrationError, calibrate, format_report, save_calibration
     from coach.video.probe import VideoError
 
     settings = get_settings()
-    clips = {
-        "still": args.still or [], "moving": args.moving or [],
-        "counter_strafe": args.counter_strafe or [], "flick": args.flick or [],
-    }
     try:
-        result = calibrate({k: v for k, v in clips.items() if v}, settings)
+        result = calibrate(_labeled_clips(args), settings)
     except (CalibrationError, VideoError) as e:
         raise SystemExit(f"Kalibrierung fehlgeschlagen: {e}") from e
     output = args.output or settings.calibration_path
     save_calibration(result, output)
     print(format_report(result))
-    print(f"\nGespeichert: {output}  (wird bei jeder lokalen Analyse automatisch verwendet)")
+    print(f"\nGespeichert: {output}")
+    if not result["passed"]:
+        raise SystemExit(1)
+
+
+def cmd_validate(args: argparse.Namespace) -> None:
+    from coach.calibration import CalibrationError, format_validation, validate
+    from coach.video.probe import VideoError
+
+    try:
+        validation = validate(_labeled_clips(args), get_settings())
+    except (CalibrationError, VideoError) as e:
+        raise SystemExit(f"Prüfung fehlgeschlagen: {e}") from e
+    print(format_validation(validation))
+    if not validation["passed"]:
+        raise SystemExit(1)
 
 
 def cmd_hud_check(args: argparse.Namespace) -> None:
@@ -99,16 +116,19 @@ def cmd_hud_check(args: argparse.Namespace) -> None:
     from coach.video.probe import VideoError
 
     try:
-        out, detection = hud_check(args.video, args.time, get_settings(), args.out)
+        out, summary = hud_check(args.video, args.time, get_settings(), args.out)
     except VideoError as e:
         raise SystemExit(f"HUD-Check fehlgeschlagen: {e}") from e
+    geo = summary["geometry"]
     print(f"Bild mit den Analysebereichen gespeichert: {out}")
-    if detection and (detection["weapon_roi"] or detection["ammo_roi"]):
-        print(f"Automatisch erkannt (aus {detection['events']} Schussgeräuschen): "
-              f"Waffe {detection['weapon_roi']}, Munition {detection['ammo_roi']}")
-    else:
-        print("Keine automatische Erkennung möglich (zu wenige eigene Schüsse) – es gelten die eingestellten Kästen.")
-    print("Passen die Kästen nicht, setze COACH_WEAPON_ROI / COACH_AMMO_ROI in der .env.")
+    print(f"Spielbild: {geo['content'][2] - geo['content'][0]}×{geo['content'][3] - geo['content'][1]} "
+          f"({geo['aspect']}:1){' – schwarze Balken abgeschnitten' if geo['letterboxed'] else ''}")
+    print(f"Sichtfeld: {summary['hfov_deg']}° ({summary['sources']['hfov']})")
+    print(f"Waffe: {summary['sources']['weapon']}, Munitionsanzeige: {summary['sources']['ammo']} "
+          f"({summary['ammo_votes']} Schüsse mit fallender Munition gefunden)")
+    value = summary["ammo_value"]
+    print(f"Munition bei {args.time:g} s gelesen: {value if value is not None else 'nicht lesbar'}")
+    print("Stimmt die Zahl mit dem Bild überein? Sonst kann der Coach deine Schüsse nicht bestätigen.")
 
 
 def cmd_train(args: argparse.Namespace) -> None:
@@ -171,6 +191,13 @@ def main(argv: list[str] | None = None) -> None:
     c.add_argument("--flick", type=Path, nargs="+", help="Clips: stehend, Flick, dann geschossen")
     c.add_argument("--output", type=Path, help="Zieldatei (Standard: data/calibration.json)")
     c.set_defaults(func=cmd_calibrate)
+
+    v = sub.add_parser("validate", help="Kalibrierung mit neuen, separaten Range-Clips prüfen")
+    v.add_argument("--still", type=Path, nargs="+", help="NEUE Clips: stehend geschossen")
+    v.add_argument("--moving", type=Path, nargs="+", help="NEUE Clips: im Laufen geschossen")
+    v.add_argument("--counter-strafe", type=Path, nargs="+", help="NEUE Clips: Counter-Strafe")
+    v.add_argument("--flick", type=Path, nargs="+", help="NEUE Clips: Flick, dann Schuss")
+    v.set_defaults(func=cmd_validate)
 
     hc = sub.add_parser("hud-check", help="Bild mit den verwendeten HUD-Bereichen erzeugen")
     hc.add_argument("video", type=Path)

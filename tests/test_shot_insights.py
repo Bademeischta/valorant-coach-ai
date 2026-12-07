@@ -1,6 +1,5 @@
 """Tests für HUD-Erkennung, Bewegungsrichtung, Schussarten, Verlauf und Kalibrierung per API."""
 
-import json
 import time
 
 import pytest
@@ -12,8 +11,9 @@ from coach.local_coaching import progress_note, summarize
 from coach.video.audio import analyze_audio
 from coach.video.metrics import group_shots, shot_metrics
 from coach.video.probe import probe_video
-from coach.video.shots import Thresholds, analyze_shots
+from coach.video.shots import Thresholds
 from tests import synth_pov as sp
+from tests.conftest import shot_events
 
 
 def _settings(tmp_path, **kw):
@@ -21,9 +21,7 @@ def _settings(tmp_path, **kw):
 
 
 def _event(video, shot):
-    s = Settings(_env_file=None)
-    return analyze_shots(probe_video(video), [shot], weapon_roi=s.weapon_roi, ammo_roi=s.ammo_roi,
-                         minimap_roi=s.minimap_roi, killfeed_roi=s.killfeed_roi)[0]
+    return shot_events(video, [shot])[0]
 
 
 # ------------------------------------------------------------------ Richtung
@@ -52,47 +50,42 @@ def test_no_direction_when_standing(tmp_path):
 def lefty_video(tmp_path_factory):
     own = [1.0, 1.6, 2.4, 3.0, 3.7, 4.5, 5.2, 6.0, 6.6, 7.3]
     motion = sp.sequence((0, sp.still()), (2.2, sp.strafe()), (4.2, sp.flick_before([4.5, 5.2])), (5.4, sp.still()))
-    scenario = sp.Scenario(8.0, motion, own_shots=own, enemy_shots=[2.0, 4.0, 5.6, 7.0],
-                           gun_side="left", ammo_box=(60, 326))
+    scenario = sp.Scenario(8.0, motion, own_shots=own, enemy_shots=[2.0, 4.0, 5.6, 7.0], gun_side="left")
     return sp.render(scenario, tmp_path_factory.mktemp("lefty") / "lefty.mp4"), own
 
 
-def test_auto_hud_finds_left_handed_weapon(lefty_video, tmp_path):
+def test_left_handed_weapon_is_found_and_own_shots_come_from_ammo(lefty_video, tmp_path):
     video, own = lefty_video
     info = probe_video(video)
     candidates = analyze_audio(video).shot_candidates(100)
 
+    # Eigene Schüsse hängen nur an der Munition – auch mit falschem Waffenkasten werden sie gefunden
     fixed = shot_metrics(info, candidates, _settings(tmp_path, auto_hud=False))
-    assert fixed["own_shots"] == 0 and fixed["status"] == "no_own_shots"
-    assert fixed["hud"]["source"] == "config"
+    assert fixed["own_shots"] == len(own) and fixed["setup"]["sources"]["weapon"] == "config"
 
     preview = tmp_path / "hud.jpg"
     auto = shot_metrics(info, candidates, _settings(tmp_path), thumbnail_dir=tmp_path / "thumbs", hud_preview=preview)
-    assert auto["hud"]["source"] == "auto"
-    x0, _, x1, _ = auto["hud"]["weapon_roi"]
+    assert auto["setup"]["sources"]["weapon"] == "auto"
+    x0, _, x1, _ = auto["setup"]["weapon_roi"]
     assert x1 < 0.5  # Waffe links erkannt
-    assert auto["own_shots"] >= len(own) - 1
-    # Kein Gegnerschuss wird als eigener gezählt (eigene + andere = alle Geräusche)
-    own_times = {round(e["time"], 1) for e in auto["events"]}
-    assert not own_times & {2.0, 4.0, 5.6, 7.0}
-    assert auto["own_shots"] + auto["other_sounds"] == auto["candidates"]
-    assert auto["hud"]["preview"] == "hud.jpg" and preview.stat().st_size > 0
+    assert auto["own_shots"] == len(own) and auto["other_sounds"] == 4
+    assert auto["setup"]["preview"] == "hud.jpg" and preview.stat().st_size > 0
     thumbs = [e["thumb"] for e in auto["events"] if e.get("thumb")]
     assert thumbs and all((tmp_path / "thumbs" / t).is_file() for t in thumbs)
 
 
 # ------------------------------------------------------------- Schussarten
-def test_group_shots_inherits_salvo_and_types():
+def test_group_shots_only_uses_confirmed_shots():
     def ev(t, own):
         return {"time": t, "own": own, "movement": "still", "flick": False}
 
     events = [ev(1.0, True), ev(1.1, False), ev(1.2, True), ev(1.32, None), ev(3.0, True),
               ev(5.0, True), ev(5.1, True), ev(5.2, True), ev(5.3, True), ev(5.4, True), ev(7.0, False)]
     own = group_shots(events)
-    assert [e["time"] for e in own] == [1.0, 1.1, 1.2, 1.32, 3.0, 5.0, 5.1, 5.2, 5.3, 5.4]
-    assert own[1]["own_source"] == "salve" and own[3]["own_source"] == "salve"
-    assert [e["shot_type"] for e in own] == ["burst"] * 4 + ["tap"] + ["spray"] * 5
-    assert [e["first"] for e in own] == [True, False, False, False, True, True, False, False, False, False]
+    # Abgelehnte/unbestätigte Geräusche werden nicht nachträglich zu eigenen Schüssen
+    assert [e["time"] for e in own] == [1.0, 1.2, 3.0, 5.0, 5.1, 5.2, 5.3, 5.4]
+    assert [e["shot_type"] for e in own] == ["burst"] * 2 + ["tap"] + ["spray"] * 5
+    assert [e["first"] for e in own] == [True, False, True, True, False, False, False, False]
 
 
 @pytest.mark.parametrize("thresholds", [Thresholds(), Thresholds(moving_bob=0.15, still_bob=0.05)])
@@ -120,6 +113,7 @@ def _metrics(**kw):
     base = {"status": "ok", "calibrated": True, "candidates": 20, "own_shots": 12, "other_sounds": 8, "unverified": 0,
             "measured": 12, "moving": 6, "still": 6, "unclear": 0, "moving_ratio": 0.5, "flicks": 0,
             "first_measured": 8, "first_moving": 4, "first_moving_ratio": 0.5,
+            "validated": True,
             "directions": {"lateral": 1, "forward": 3, "vertical": 2, "diagonal": 0, "unknown": 0},
             "shot_groups": {"tap": 6, "burst": 1, "spray": 1}, "sprays_started_moving": 2, "events": []}
     return {**base, **kw}
@@ -156,26 +150,41 @@ def _wait(client, url, timeout=120):
     raise AssertionError("Job wurde nicht fertig")
 
 
-def test_calibration_and_progress_via_api(tmp_path, pov_video):
+def test_calibration_validation_and_progress_via_api(tmp_path, pov_video):
     settings = _settings(tmp_path)
-    shots = [1.0, 1.6, 2.2, 2.8, 3.4, 4.0]
-    clips = {
-        "still": sp.render(sp.Scenario(4.6, sp.still(), own_shots=shots), tmp_path / "still.mp4"),
-        "moving": sp.render(sp.Scenario(4.6, sp.strafe(), own_shots=shots), tmp_path / "moving.mp4"),
-    }
-    with TestClient(create_app(settings)) as client:
-        assert client.get("/api/calibration").json() == {"calibrated": False, "result": None}
-        assert client.post("/api/calibration", files=[("still", ("s.mp4", b"x", "video/mp4"))]).status_code == 400
+    shots = [round(1.0 + 0.55 * k, 2) for k in range(10)]
+    later = [round(s + 0.13, 2) for s in shots]
 
-        files = [(label, (path.name, path.read_bytes(), "video/mp4")) for label, path in clips.items()]
-        job = client.post("/api/calibration", files=files).json()
+    def clip(name, motion, times):
+        return sp.render(sp.Scenario(times[-1] + 0.7, motion, own_shots=times), tmp_path / name)
+
+    calibration_clips = {"still": clip("still.mp4", sp.still(), shots), "moving": clip("moving.mp4", sp.strafe(), shots)}
+    validation_clips = {"still": clip("still2.mp4", sp.still(x=0.2), later), "moving": clip("moving2.mp4", sp.strafe(), later)}
+
+    def files(clips):
+        return [(label, (path.name, path.read_bytes(), "video/mp4")) for label, path in clips.items()]
+
+    with TestClient(create_app(settings)) as client:
+        state = client.get("/api/calibration").json()
+        assert state["calibrated"] is False and state["validated"] is False and state["result"] is None
+        assert client.post("/api/calibration", files=[("still", ("s.mp4", b"x", "video/mp4"))]).status_code == 400
+        assert client.post("/api/calibration/validate", files=files(validation_clips)).status_code == 409
+
+        job = client.post("/api/calibration", files=files(calibration_clips)).json()
         data = _wait(client, f"/api/calibration/jobs/{job['id']}")
         assert data["job"]["status"] == "done", data["job"].get("error")
-        assert data["result"]["report"]["per_label"]["moving"]["correct"] == 1.0
+        assert data["result"]["passed"] is True, data["result"]["failures"]
         assert not list(settings.jobs_dir.glob(f"{job['id']}/*.mp4"))  # Clips gelöscht
         cal = client.get("/api/calibration").json()
-        assert cal["calibrated"] and cal["result"]["thresholds"]["moving_translation_dps"] > 0
-        assert client.get("/api/config").json()["calibrated"] is True
+        assert cal["calibrated"] and not cal["validated"]
+        assert client.get("/api/config").json()["calibration_validated"] is False
+
+        check = client.post("/api/calibration/validate", files=files(validation_clips)).json()
+        data = _wait(client, f"/api/calibration/jobs/{check['id']}")
+        assert data["job"]["status"] == "done", data["job"].get("error")
+        assert data["result"]["passed"] is True, data["result"]["failures"]
+        assert client.get("/api/calibration").json()["validated"] is True
+        assert client.get("/api/config").json()["calibration_validated"] is True
 
         # Zwei Analysen → Verlauf, Vorschaubilder und HUD-Bild abrufbar
         ids = []
@@ -184,15 +193,14 @@ def test_calibration_and_progress_via_api(tmp_path, pov_video):
                 ids.append(client.post("/api/analyses", files={"file": ("pov.mp4", f, "video/mp4")}).json()["id"])
             result = _wait(client, f"/api/analyses/{ids[-1]}")["result"]
         shots_metric = result["metrics"]["shots"]
-        assert shots_metric["calibrated"] is True
+        assert shots_metric["validated"] is True and shots_metric["experimental"] is False
         thumb = next(e["thumb"] for e in shots_metric["events"] if e.get("thumb"))
         assert client.get(f"/api/analyses/{ids[-1]}/frames/{thumb}").status_code == 200
         assert client.get(f"/api/analyses/{ids[-1]}/frames/hud.jpg").status_code == 200
         history = client.get("/api/progress").json()
         assert [h["id"] for h in history] == ids
-        assert all(h["moving_ratio"] is not None for h in history)
+        assert all(h["moving_ratio"] is not None and h["validated"] for h in history)
         assert "Letzte Analyse" in result["report"]["progress_note"]
 
         assert client.delete("/api/calibration").status_code == 204
         assert client.get("/api/calibration").json()["calibrated"] is False
-        assert json.loads((settings.jobs_dir / job["id"] / "result.json").read_text())["version"] == 1
