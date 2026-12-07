@@ -10,13 +10,18 @@ from coach.video.geometry import valorant_hfov
 from coach.video.hud_detect import prepare_setup
 from coach.video.hud_overlay import save_hud_overlay
 from coach.video.probe import VideoError, VideoInfo
-from coach.video.shots import CalibrationState, Thresholds, analyze_shots, classify_movement
+from coach.video.shots import (
+    BURST_GAP,
+    RECOIL_SETTLE,
+    CalibrationState,
+    Thresholds,
+    analyze_shots,
+    classify_movement,
+    mark_follow_ups,
+    recoil_thresholds,
+)
 
 MAX_EVENTS = 500
-# Bestätigte eigene Schüsse mit höchstens diesem Abstand bilden eine Salve (Vandal ~0,10 s)
-BURST_GAP = 0.22
-# So lange wackelt die Waffe nach einem Schuss vom Rückstoß – Waffen-Wippen ist dann kein Laufsignal
-RECOIL_SETTLE = 0.4
 DIRECTIONS = ("lateral", "forward", "vertical", "diagonal")
 MIN_READABLE = 0.2  # darunter gilt die Munitionsanzeige im Video als unlesbar
 
@@ -25,17 +30,26 @@ def _shot_type(size: int) -> str:
     return "tap" if size == 1 else "burst" if size <= 4 else "spray"
 
 
-def ignore_bob_after_recoil(own: list[dict], thr: Thresholds) -> None:
-    """Direkt nach einem eigenen Schuss zählt nur die Bildbewegung, nicht das Waffen-Wippen."""
+def settle_after_recoil(own: list[dict], thr: Thresholds) -> None:
+    """Folgeschüsse (kurz nach dem vorigen eigenen Schuss): kein Waffen-Wippen, und "in Bewegung"
+    erst mit deutlichem Abstand zur Schwelle – der Rückstoß allein erzeugt schon etwas Parallaxe."""
+    mark_follow_ups(own)
+    strict = recoil_thresholds(thr)
     previous = float("-inf")
     for e in own:
-        if e["time"] - previous <= RECOIL_SETTLE and e.get("viewmodel") is not None:
-            movement = classify_movement(e.get("translation_dps"), None, thr, e.get("rotation_dps"))
-            if movement != e["movement"]:
-                e["movement"] = movement
-                if movement != "moving":
-                    e["direction"] = None
+        since = e["time"] - previous
         previous = e["time"]
+        if e.get("follow_up"):
+            rule = strict                     # Folgeschuss derselben Salve
+        elif since <= RECOIL_SETTLE and e.get("viewmodel") is not None:
+            rule = thr                        # Waffe wackelt noch: nur die Bildbewegung zählt
+        else:
+            continue
+        movement = classify_movement(e.get("translation_dps"), None, rule, e.get("rotation_dps"))
+        if movement != e["movement"]:
+            e["movement"] = movement
+            if movement != "moving":
+                e["direction"] = None
 
 
 def group_shots(events: list[dict]) -> list[dict]:
@@ -90,7 +104,7 @@ def shot_metrics(
         av_offset = analysis.av_offset
     report(1.0)
     own = group_shots(events)
-    ignore_bob_after_recoil(own, thr)
+    settle_after_recoil(own, thr)
 
     preview_name = None
     if hud_preview is not None and setup is not None:

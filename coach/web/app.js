@@ -755,7 +755,8 @@ const CAL_LABELS = {
   counter_strafe: ["Counter-Strafe", "Laufen, Gegentaste antippen, im Stillstand schießen, weiterlaufen"],
   flick: ["Flick", "Stillstehen, Maus schnell zu einem Ziel reißen, schießen"],
 };
-const pctOrDash = (v) => (Number.isFinite(v) ? fmtPct(v) : "–");
+// Kalibrierung: abgerundet, damit 84,6 % nicht als "85 %" neben einer 85-%-Grenze steht
+const pctOrDash = (v) => (Number.isFinite(v) ? `${Math.floor(v * 100 + 1e-9)} %` : "–");
 
 function labelTable(perLabel) {
   const tone = (v, good, warn) => v == null ? "" : v >= good ? "good-text" : v >= warn ? "warn-text" : "bad-text";
@@ -769,7 +770,8 @@ function labelTable(perLabel) {
     h("table", { class: "cal-table" },
       h("thead", {}, h("tr", {}, ["Clip-Art", "Kugeln", "davon gefunden", "bewegt", "still", "unklar", "richtig"].map((t) => h("th", {}, t)))),
       h("tbody", {}, rows)),
-    h("p", { class: "muted small" }, "Kugeln = laut Munitionsanzeige abgegeben, gefunden = davon einem Schussgeräusch zugeordnet."));
+    h("p", { class: "muted small" }, "Kugeln = laut Munitionsanzeige abgegeben, gefunden = davon einem Schussgeräusch zugeordnet. ",
+      "Bewegt/still/richtig gelten für Einzelschüsse und den ersten Schuss jeder Salve – Folgeschüsse sind vom Rückstoß beeinflusst."));
 }
 
 function clipDiagnostics(clips) {

@@ -27,7 +27,16 @@ from coach.video.hud_detect import prepare_setup
 from coach.video.frames import extract_frame
 from coach.video.hud_overlay import read_ammo_at, save_hud_overlay
 from coach.video.probe import probe_video
-from coach.video.shots import ASPECT_TOLERANCE, CALIBRATION_VERSION, Thresholds, body_motion, analyze_shots, classify_movement, load_calibration
+from coach.video.shots import (
+    ASPECT_TOLERANCE,
+    CALIBRATION_VERSION,
+    Thresholds,
+    body_motion,
+    analyze_shots,
+    classify_movement,
+    load_calibration,
+    mark_follow_ups,
+)
 
 LABELS: dict[str, str] = {
     "still": "Stehend geschossen",
@@ -101,6 +110,7 @@ def collect_clip(path: Path, label: str, settings: Settings, fp: str = "") -> Cl
         raise CalibrationError(f"{path.name}: Keine Schussgeräusche gefunden.")
     setup, diagnostics = prepare_setup(info, onsets, settings)
     analysis = analyze_shots(info, onsets, setup, own_mode=settings.own_shot_mode)
+    mark_follow_ups(analysis.events)
     shot_steps = [s for s in analysis.steps if s.kind == "shot"]
     ammo = {
         "sounds": len(analysis.events),
@@ -203,8 +213,10 @@ def _evaluate(by_label: dict[str, list[dict]], thresholds: Thresholds, own_mode:
         if not shots:
             continue
         confirmed = [e for e in shots if e.get("own")] if own_mode != "spike" else list(shots)
+        # Bewertet wird nur der erste Schuss einer Salve (siehe mark_follow_ups)
+        firsts = [e for e in confirmed if not e.get("follow_up")]
         states = [classify_movement(e.get("translation_dps"), e.get("viewmodel"), thresholds, e.get("rotation_dps"))
-                  for e in confirmed]
+                  for e in firsts]
         expected = "moving" if label == "moving" else "still"
         known = [s for s in states if s != "unclear"]
         totals = ammo.get(label, {})
@@ -213,6 +225,7 @@ def _evaluate(by_label: dict[str, list[dict]], thresholds: Thresholds, own_mode:
             "sounds": len(shots),
             "bullets": bullets,
             "shots": len(confirmed),
+            "first_shots": len(firsts),
             "own_detected": round(min(1.0, len(confirmed) / bullets), 3) if bullets else None,
             "readable": round(totals["readable"], 3) if "readable" in totals else None,
             "moving": states.count("moving"),
@@ -229,12 +242,13 @@ def _evaluate(by_label: dict[str, list[dict]], thresholds: Thresholds, own_mode:
             elif not bullets:
                 failures.append(f"{name}: Munition sinkt nicht – in der Range „Unendliche Munition“ ausschalten")
             elif row["own_detected"] < MIN_CONFIRMED:
-                failures.append(f"{name}: nur {row['own_detected']:.0%} der abgegebenen Kugeln ({bullets}) einem "
+                failures.append(f"{name}: nur {row['own_detected']:.1%} der abgegebenen Kugeln ({bullets}) einem "
                                 "Schussgeräusch zugeordnet")
         if len(known) < MIN_MEASURED:
-            failures.append(f"{name}: nur {len(known)} messbare Schüsse (mindestens {MIN_MEASURED})")
+            failures.append(f"{name}: nur {len(known)} messbare Einzelschüsse bzw. erste Schüsse einer Salve "
+                            f"(mindestens {MIN_MEASURED}) – mehr einzelne Schüsse mit kurzer Pause abgeben")
         if row["correct"] is not None and row["correct"] < MIN_CORRECT:
-            failures.append(f"{name}: nur {row['correct']:.0%} richtig eingeordnet")
+            failures.append(f"{name}: nur {row['correct']:.1%} richtig eingeordnet (nötig {MIN_CORRECT:.0%})")
         if states and row["unclear"] / len(states) > MAX_UNCLEAR:
             failures.append(f"{name}: {row['unclear']} von {len(states)} Schüssen unklar")
     return per_label, failures
@@ -266,7 +280,9 @@ def calibrate(
         raise CalibrationError("Mindestens je ein Clip „stehend“ (--still) und „im Laufen“ (--moving) wird gebraucht.")
     features, by_label = _collect(clips, settings, progress)
     own_mode = settings.own_shot_mode
-    usable = {label: [e for e in shots if e.get("own")] if own_mode != "spike" else shots
+    # Schwellen nur aus ersten Schüssen: Folgeschüsse sind vom Rückstoß verfälscht und oft schon
+    # wieder in Bewegung – ihre Clip-Bezeichnung stimmt nicht sicher.
+    usable = {label: [e for e in shots if (e.get("own") or own_mode == "spike") and not e.get("follow_up")]
               for label, shots in by_label.items()}
 
     # Bewegung: Parallaxe-Rest im Laufen vs. stehend/Counter-Strafe/Flick (nur bestätigte Schüsse)
@@ -403,7 +419,8 @@ def save_calibration(result: dict, path: Path) -> None:
 
 
 def _pct(value: float | None) -> str:
-    return "–" if value is None else f"{value * 100:.0f} %"
+    # abgerundet: 84,6 % darf nicht als "85 %" neben einer 85-%-Grenze stehen
+    return "–" if value is None else f"{int(value * 1000) // 10} %"
 
 
 def _table(per_label: dict) -> list[str]:

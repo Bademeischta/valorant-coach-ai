@@ -161,7 +161,7 @@ def test_failure_messages_name_the_ammo_problem():
     assert any("Unendliche Munition" in f for f in failures)
     half = [{"own": True, "translation_dps": 1.0, "viewmodel": None}] * 5 + shots
     _, failures = _evaluate({"still": half}, Thresholds(), "ammo", {"still": {"bullets": 10, "readable": 1.0}})
-    assert any("50% der abgegebenen Kugeln" in f for f in failures)
+    assert any("50.0% der abgegebenen Kugeln" in f for f in failures)
 
 
 def test_rotation_leak_is_learned_from_fast_flicks():
@@ -185,3 +185,24 @@ def test_rotation_leak_is_learned_from_fast_flicks():
     assert classify_movement(15.0, None, thr, rotation_dps=10.0) == "moving"    # Laufen
     # Ohne Flicks im Datensatz gibt es keinen Grund für einen Ausgleich
     assert fit_rotation_leak(moving, still)[0] == 0.0
+
+
+def test_only_first_shots_of_a_salvo_are_judged():
+    # Echte Counter-Strafe-Clips: Der 1. Schuss jeder Salve ist ruhig, Schuss 2 und 3 zeigen durch
+    # Rückstoß (Kamera-Kick) 3–6 °/s scheinbare Bewegung. Bewertet wird nur der erste Schuss.
+    from coach.calibration import _evaluate
+    from coach.video.shots import Thresholds, mark_follow_ups
+
+    events = []
+    for start in [1.0, 2.5, 4.0, 5.5, 7.0, 8.5, 10.0, 11.5, 13.0]:
+        events += [{"time": start, "own": True, "translation_dps": 0.3, "rotation_dps": 0.5, "viewmodel": None},
+                   {"time": start + 0.1, "own": True, "translation_dps": 5.0, "rotation_dps": 7.5, "viewmodel": None},
+                   {"time": start + 0.2, "own": True, "translation_dps": 4.0, "rotation_dps": 7.0, "viewmodel": None}]
+    mark_follow_ups(events)
+    assert sum(not e["follow_up"] for e in events) == 9
+    thr = Thresholds(moving_translation_dps=2.8, still_translation_dps=1.8)
+    per, failures = _evaluate({"counter_strafe": events}, thr, "ammo",
+                              {"counter_strafe": {"bullets": len(events), "readable": 1.0}})
+    row = per["counter_strafe"]
+    assert row["shots"] == 27 and row["first_shots"] == 9 and row["own_detected"] == 1.0
+    assert row["still"] == 9 and row["moving"] == 0 and row["correct"] == 1.0 and failures == []

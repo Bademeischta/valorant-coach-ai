@@ -204,3 +204,24 @@ def test_calibration_validation_and_progress_via_api(tmp_path, pov_video):
 
         assert client.delete("/api/calibration").status_code == 204
         assert client.get("/api/calibration").json()["calibrated"] is False
+
+
+def test_follow_up_shots_need_clear_motion_to_count_as_moving():
+    from coach.video.metrics import settle_after_recoil
+
+    thr = Thresholds(moving_translation_dps=3.0, still_translation_dps=2.0)
+    shots = [
+        {"time": 1.0, "own": True, "movement": "still", "translation_dps": 0.5, "rotation_dps": 0.0, "viewmodel": 0.01},
+        # Folgeschuss: 5 °/s reicht bei Rückstoß nicht für "bewegt" (nötig max(2×3, 3+3) = 6)
+        {"time": 1.1, "own": True, "movement": "moving", "translation_dps": 5.0, "rotation_dps": 7.0, "viewmodel": 4.0,
+         "direction": "lateral"},
+        {"time": 1.2, "own": True, "movement": "moving", "translation_dps": 20.0, "rotation_dps": 7.0, "viewmodel": 4.0,
+         "direction": "lateral"},
+        # Neuer Einzelschuss 0,6 s später: normale Schwellen
+        {"time": 1.8, "own": True, "movement": "moving", "translation_dps": 5.0, "rotation_dps": 0.0, "viewmodel": 0.2,
+         "direction": "lateral"},
+    ]
+    settle_after_recoil(shots, thr)
+    assert [e["movement"] for e in shots] == ["still", "unclear", "moving", "moving"]
+    assert [e["follow_up"] for e in shots] == [False, True, True, False]
+    assert shots[1]["direction"] is None

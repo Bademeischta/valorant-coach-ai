@@ -20,7 +20,7 @@ from __future__ import annotations
 import bisect
 import json
 from collections import deque
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 from math import isfinite
 from pathlib import Path
 from typing import Callable, Literal
@@ -49,6 +49,9 @@ MIN_TRACKS = 12
 STATIC_CHECK_PX = 1.5                 # ab dieser erwarteten Bildbewegung durch Drehung …
 STATIC_SHARE = 0.3                    # … gelten Punkte mit weniger als 30 % davon als Overlay
 BOB_MAX_ROTATION = 60.0               # °/s Kameradrehung, ab der das Waffen-Wippen nicht zählt
+BURST_GAP = 0.22                      # s: kürzerer Abstand zum vorigen eigenen Schuss = Folgeschuss derselben Salve
+RECOIL_SETTLE = 0.4                   # s: so lange wackelt die Waffe nach einem Schuss (Wippen kein Laufsignal)
+RECOIL_MARGIN_DPS = 3.0               # Mindestaufschlag auf die Bewegt-Schwelle bei Folgeschüssen
 DIRECTION_PAIRS = 5                   # Bildpaare, über die die Laufrichtung gemittelt wird
 DIAGONAL_BAND = (27.0, 63.0)          # Grad zwischen vorwärts (0°) und seitlich (90°)
 MIN_CORNER_STRENGTH = 3e-4             # kleinster Eigenwert eines brauchbaren Verfolgungspunkts
@@ -378,6 +381,25 @@ def viewmodel_speed(before: np.ndarray, after: np.ndarray, dt: float) -> float |
     window = cv2.createHanningWindow((w, h), cv2.CV_32F)
     (dx, dy), _ = cv2.phaseCorrelate(before.astype(np.float32), after.astype(np.float32), window)
     return float(np.hypot(dx, dy) / before.shape[1] / dt)
+
+
+def mark_follow_ups(events: list[dict]) -> None:
+    """Setzt `follow_up` für eigene Schüsse, die kurz nach dem vorigen eigenen Schuss fallen.
+
+    Bei Folgeschüssen einer Salve stören Rückstoß (Kamera-Kick), Mündungsfeuer und Einschläge die
+    Messung, und viele Spieler laufen dabei schon wieder los. Sicher beurteilen lässt sich nur der
+    erste Schuss – genau der, um den es beim Counter-Strafing geht.
+    """
+    previous = float("-inf")
+    for e in sorted((e for e in events if e.get("own")), key=lambda e: e["time"]):
+        e["follow_up"] = e["time"] - previous <= BURST_GAP
+        previous = e["time"]
+
+
+def recoil_thresholds(thr: Thresholds) -> Thresholds:
+    """Schwellen für Folgeschüsse: "in Bewegung" erst bei deutlich mehr Parallaxe, dazwischen unklar."""
+    moving = max(2 * thr.moving_translation_dps, thr.moving_translation_dps + RECOIL_MARGIN_DPS)
+    return replace(thr, moving_translation_dps=moving, moving_bob=None, still_bob=None)
 
 
 def body_motion(translation_dps: float | None, rotation_dps: float | None, thr: Thresholds) -> float | None:
