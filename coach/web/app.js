@@ -752,7 +752,7 @@ async function loadRefs(box) {
 const CAL_LABELS = {
   still: ["Stehend", "Stillstehen (keine Taste) und schießen"],
   moving: ["Im Laufen", "In EINE Richtung durchlaufen (nur A oder nur D halten) und dabei schießen – nicht hin und her wechseln"],
-  counter_strafe: ["Counter-Strafe", "Laufen, Gegentaste antippen, im Stillstand schießen, weiterlaufen"],
+  counter_strafe: ["Counter-Strafe", "Laufen, Gegentaste antippen, im Stillstand schießen, weiterlaufen – wird nicht bewertet, zeigt dir, wie sauber du stoppst"],
   flick: ["Flick", "Stillstehen, Maus schnell zu einem Ziel reißen, schießen"],
 };
 // Kalibrierung: abgerundet, damit 84,6 % nicht als "85 %" neben einer 85-%-Grenze steht
@@ -765,11 +765,17 @@ function labelTable(perLabel) {
     h("td", {}, r.bullets ?? r.shots),
     h("td", { class: tone(r.own_detected, 0.85, 0.6) }, pctOrDash(r.own_detected)),
     h("td", {}, r.moving), h("td", {}, r.still), h("td", {}, r.unclear),
-    h("td", { class: tone(r.correct, 0.85, 0.7) }, pctOrDash(r.correct))));
+    r.skill ? h("td", { class: "muted" }, "Übung") : h("td", { class: tone(r.correct, 0.85, 0.7) }, pctOrDash(r.correct))));
+  const cs = (perLabel || {}).counter_strafe;
+  const csTotal = cs ? cs.still + cs.moving + cs.unclear : 0;
   return h("div", {},
     h("table", { class: "cal-table" },
       h("thead", {}, h("tr", {}, ["Clip-Art", "Kugeln", "davon gefunden", "bewegt", "still", "unklar", "richtig"].map((t) => h("th", {}, t)))),
       h("tbody", {}, rows)),
+    csTotal ? h("p", {}, h("b", {}, "Deine Counter-Strafes: "),
+      `${cs.still} von ${csTotal} ersten Schüssen im Stillstand (${Math.round(100 * cs.still / csTotal)} %), `,
+      `${cs.moving} noch in Bewegung, ${cs.unclear} unklar. `,
+      h("span", { class: "muted small" }, "Das ist dein Ergebnis, keine Bedingung für die Kalibrierung.")) : null,
     h("p", { class: "muted small" }, "Kugeln = laut Munitionsanzeige abgegeben, gefunden = davon einem Schussgeräusch zugeordnet. ",
       "Bewegt/still/richtig gelten für Einzelschüsse und den ersten Schuss jeder Salve – Folgeschüsse sind vom Rückstoß beeinflusst."));
 }

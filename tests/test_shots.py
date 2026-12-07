@@ -48,11 +48,15 @@ def test_classify_movement_rules():
     assert classify_movement(2.0, None, thr) == "still"
     assert classify_movement(8.0, None, thr) == "unclear"
     assert classify_movement(None, None, thr) == "unclear"
-    # Waffen-Wippen zählt nur mit kalibrierter Schwelle – dann reicht es allein für "moving"
+    # Waffen-Wippen zählt nur mit kalibrierter Schwelle – und nur, wenn die Bildmessung nicht eindeutig
+    # ist (Nachlade-/Inspect-Animationen und Nachschwingen nach Counter-Strafes sähen sonst wie Laufen aus)
     assert classify_movement(2.0, 0.5, thr) == "still"
     calibrated = Thresholds(moving_bob=0.15, still_bob=0.05)
-    assert classify_movement(2.0, 0.5, calibrated) == "moving"
-    assert classify_movement(2.0, 0.01, calibrated) == "still"
+    assert classify_movement(2.0, 29.0, calibrated) == "still"     # Bild sagt klar "steht"
+    assert classify_movement(40.0, 0.01, calibrated) == "moving"   # Bild sagt klar "läuft"
+    assert classify_movement(8.0, 0.5, calibrated) == "moving"     # Graubereich: Wippen entscheidet
+    assert classify_movement(8.0, 0.01, calibrated) == "still"
+    assert classify_movement(None, 0.5, calibrated) == "moving"
     assert classify_movement(None, 0.01, calibrated) == "still"
 
 

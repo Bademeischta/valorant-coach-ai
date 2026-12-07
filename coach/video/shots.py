@@ -428,12 +428,13 @@ def classify_movement(translation_dps: float | None, bob: float | None, thr: Thr
             by_bob = "still"
         else:
             by_bob = "unclear"
-    if "moving" in (by_translation, by_bob):
-        return "moving"
-    if by_translation == "still" and by_bob in (None, "still"):
-        return "still"
-    if by_translation is None and by_bob == "still":
-        return "still"
+    # Die Bildmessung entscheidet, wenn sie eindeutig ist. Das Waffen-Wippen hilft nur im Graubereich
+    # oder ohne Bildmessung: Nachlade-, Zieh- und Inspect-Animationen sowie das Nachschwingen nach
+    # einem Counter-Strafe sehen sonst wie Laufen aus.
+    if by_translation in ("moving", "still"):
+        return by_translation
+    if by_bob in ("moving", "still"):
+        return by_bob
     return "unclear"
 
 

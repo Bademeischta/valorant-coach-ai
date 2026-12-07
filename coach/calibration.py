@@ -50,6 +50,13 @@ MIN_SEPARATION = 0.90     # Trennschärfe Laufen vs. Stehen (Balanced Accuracy)
 MIN_CORRECT = 0.85        # Anteil richtig eingeordneter Schüsse pro Clip-Art
 MIN_CONFIRMED = 0.85      # Anteil der Schüsse, die über die Munition bestätigt wurden
 MAX_UNCLEAR = 0.30        # höchstens so viele "unklar" pro Clip-Art
+# Messrauschen bei echten Aufnahmen: Stehende und Flick-Schüsse lagen nie über ~2,3 °/s. Engere
+# Schwellen aus einem ruhigen Range-Clip wären in Matches (Rauch, Effekte, Gegner) zu empfindlich.
+MIN_STILL_DPS = 2.5
+MIN_MOVING_DPS = 3.5
+# Diese Clip-Arten lassen sich zuverlässig ausführen und prüfen die Messung. Counter-Strafe ist die
+# Fähigkeit, die gemessen wird – dort ist "sauber gestoppt" nicht garantiert, also ein Ergebnis.
+GATED = ("still", "moving", "flick")
 MIN_MEASURED = 8          # mindestens so viele gemessene Schüsse pro Clip-Art
 
 
@@ -235,6 +242,9 @@ def _evaluate(by_label: dict[str, list[dict]], thresholds: Thresholds, own_mode:
         }
         per_label[label] = row
         name = LABELS[label]
+        if label not in GATED:
+            row["skill"] = True  # Ergebnis deiner Ausführung, keine Qualitätsgrenze
+            continue
         if own_mode != "spike":
             if not bullets and (row["readable"] or 0) < 0.5:
                 failures.append(f"{name}: Munitionsanzeige nicht gelesen (nur {row['readable'] or 0:.0%} der Geräusche) "
@@ -285,9 +295,10 @@ def calibrate(
     usable = {label: [e for e in shots if (e.get("own") or own_mode == "spike") and not e.get("follow_up")]
               for label, shots in by_label.items()}
 
-    # Bewegung: Parallaxe-Rest im Laufen vs. stehend/Counter-Strafe/Flick (nur bestätigte Schüsse)
+    # Bewegung: Parallaxe-Rest im Laufen vs. stehend/Flick (nur bestätigte erste Schüsse). Counter-
+    # Strafe-Schüsse sind nicht sicher "stehend" – viele schießen, bevor sie ganz gestoppt haben.
     moving_shots = usable["moving"]
-    still_shots = usable["still"] + usable["counter_strafe"] + usable["flick"]
+    still_shots = usable["still"] + usable["flick"]
     trans_pos, trans_neg = _values(moving_shots, "translation_dps"), _values(still_shots, "translation_dps")
     if len(trans_pos) < 3 or len(trans_neg) < 3:
         raise CalibrationError(
@@ -295,6 +306,7 @@ def calibrate(
             "Munitionsanzeige gelesen wird, und nimm eine Szene mit Struktur auf (keine leere Wand)."
         )
     leak, (still_t, moving_t, separation) = fit_rotation_leak(moving_shots, still_shots)
+    still_t, moving_t = max(min(still_t, moving_t), MIN_STILL_DPS), max(moving_t, MIN_MOVING_DPS)
 
     # Wippen der Waffe: nur verwenden, wenn es wirklich trennt
     bob_pos, bob_neg = _values(moving_shots, "viewmodel"), _values(still_shots, "viewmodel")
@@ -307,14 +319,14 @@ def calibrate(
     # Flick: Kameradrehung bei Flick-Schüssen vs. ruhigen Schüssen
     flick_t, flick_acc = Thresholds().flick_dps, None
     rot_pos = _values(usable["flick"], "rotation_dps")
-    rot_neg = _values(usable["still"] + usable["counter_strafe"], "rotation_dps")
+    rot_neg = _values(usable["still"], "rotation_dps")
     if rot_pos and rot_neg:
         flick_t, flick_acc = best_split(rot_pos, rot_neg)
         flick_t = max(flick_t, 30.0)
 
     thresholds = Thresholds(
         moving_translation_dps=round(moving_t, 2),
-        still_translation_dps=round(min(still_t, moving_t), 2),
+        still_translation_dps=round(still_t, 2),
         moving_bob=None if bob_moving is None else round(bob_moving, 4),
         still_bob=None if bob_still is None else round(bob_still, 4),
         flick_dps=round(flick_t, 1),
@@ -426,12 +438,27 @@ def _pct(value: float | None) -> str:
 def _table(per_label: dict) -> list[str]:
     lines = [f"{'Clip-Art':<22}{'Kugeln':>8}{'gefunden':>10}{'bewegt':>8}{'still':>7}{'unklar':>8}{'richtig':>9}"]
     for label, row in per_label.items():
+        correct = "Übung" if row.get("skill") else _pct(row["correct"])
         lines.append(
             f"{LABELS[label]:<22}{row.get('bullets', row['shots']):>8}{_pct(row['own_detected']):>10}{row['moving']:>8}"
-            f"{row['still']:>7}{row['unclear']:>8}{_pct(row['correct']):>9}"
+            f"{row['still']:>7}{row['unclear']:>8}{correct:>9}"
         )
+    if line := skill_line(per_label):
+        lines += ["", line]
     lines.append("Kugeln = laut Munitionsanzeige abgegeben, gefunden = davon einem Schussgeräusch zugeordnet")
     return lines
+
+
+def skill_line(per_label: dict) -> str | None:
+    """Ergebnis der Counter-Strafe-Übung in einem Satz (oder None ohne Counter-Strafe-Clip)."""
+    row = per_label.get("counter_strafe")
+    if not row or not row.get("first_shots"):
+        return None
+    total = row["still"] + row["moving"] + row["unclear"]
+    if not total:
+        return None
+    return (f"Deine Counter-Strafes: {row['still']} von {total} ersten Schüssen im Stillstand "
+            f"({row['still'] / total:.0%}), {row['moving']} noch in Bewegung, {row['unclear']} unklar.")
 
 
 def _clip_lines(clips: list[dict]) -> list[str]:

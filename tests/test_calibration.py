@@ -206,3 +206,25 @@ def test_only_first_shots_of_a_salvo_are_judged():
     row = per["counter_strafe"]
     assert row["shots"] == 27 and row["first_shots"] == 9 and row["own_detected"] == 1.0
     assert row["still"] == 9 and row["moving"] == 0 and row["correct"] == 1.0 and failures == []
+
+
+def test_sloppy_counter_strafes_are_a_result_not_a_failure():
+    # Echte Clips: Stehen/Flick nie über ~2,3 °/s, beim Counter-Strafe aber oft 3–10 °/s – der Spieler
+    # hat noch nicht ganz gestoppt. Das ist sein Ergebnis, kein Messfehler.
+    from coach.calibration import _evaluate, skill_line
+    from coach.video.shots import Thresholds
+
+    def shots(values):
+        return [{"time": 1.0 + i, "own": True, "follow_up": False, "translation_dps": v, "rotation_dps": 1.0,
+                 "viewmodel": None} for i, v in enumerate(values)]
+
+    by_label = {"still": shots([0.0, 0.3, 1.1, 0.0, 2.0, 0.5, 0.0, 1.7, 0.2, 0.0]),
+                "moving": shots([15.0, 30.0, 8.0, 22.0, 47.0, 11.0, 6.6, 19.0, 28.0, 12.0]),
+                "counter_strafe": shots([5.1, 0.4, 9.6, 2.4, 6.0, 0.0, 4.7, 8.2, 1.0, 5.5]),
+                "flick": shots([0.8, 1.2, 0.0, 2.3, 0.5, 1.7, 0.9, 0.0, 1.1, 0.4])}
+    ammo = {label: {"bullets": 10, "readable": 1.0} for label in by_label}
+    thr = Thresholds(moving_translation_dps=3.8, still_translation_dps=2.5)
+    per, failures = _evaluate(by_label, thr, "ammo", ammo)
+    assert failures == []
+    assert per["counter_strafe"]["skill"] and per["counter_strafe"]["moving"] == 6
+    assert "4 von 10 ersten Schüssen im Stillstand" in skill_line(per)
