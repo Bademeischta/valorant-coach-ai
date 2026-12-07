@@ -46,9 +46,12 @@ MAX_PAIR_GAP = 0.085
 LATEST_PAIR_END = 0.09  # das Messpaar muss so kurz vor dem Schuss enden, sonst "unklar"
 SEEK_GAP = 8.0
 MIN_TRACKS = 12
+STATIC_CHECK_PX = 1.5                 # ab dieser erwarteten Bildbewegung durch Drehung …
+STATIC_SHARE = 0.3                    # … gelten Punkte mit weniger als 30 % davon als Overlay
 BOB_MAX_ROTATION = 60.0               # °/s Kameradrehung, ab der das Waffen-Wippen nicht zählt
 DIRECTION_PAIRS = 5                   # Bildpaare, über die die Laufrichtung gemittelt wird
 DIAGONAL_BAND = (27.0, 63.0)          # Grad zwischen vorwärts (0°) und seitlich (90°)
+MIN_CORNER_STRENGTH = 3e-4             # kleinster Eigenwert eines brauchbaren Verfolgungspunkts
 EDGE_KERNEL = np.ones((13, 13), np.uint8)  # Punkte ≥ 6 px vom Maskenrand entfernt
 WEAPON_FLOOR = 1.5
 AMMO_FLOOR = 1.0
@@ -161,6 +164,11 @@ class Camera:
         rays = np.column_stack([(points[:, 0] - cx) / self.focal, (points[:, 1] - cy) / self.focal, np.ones(len(points))])
         return rays / np.linalg.norm(rays, axis=1, keepdims=True)
 
+    def project(self, rays: np.ndarray) -> np.ndarray:
+        cx, cy = (self.width - 1) / 2, (self.height - 1) / 2
+        z = np.maximum(rays[:, 2], 1e-6)
+        return np.column_stack([rays[:, 0] / z * self.focal + cx, rays[:, 1] / z * self.focal + cy])
+
 
 def fit_rotation(before: np.ndarray, after: np.ndarray) -> np.ndarray:
     """Rotation R, die die Sichtstrahlen `before` bestmöglich auf `after` abbildet (Kabsch)."""
@@ -207,7 +215,14 @@ def track_points(before: np.ndarray, after: np.ndarray, mask: np.ndarray) -> tup
     # Punkt "klebt" während einer Mausdrehung am ruhenden Overlay – das sähe wie Parallaxe aus.
     inner = cv2.erode(mask, EDGE_KERNEL)
     corners = cv2.goodFeaturesToTrack(before, maxCorners=160, qualityLevel=0.01, minDistance=6, mask=inner)
-    if corners is None or len(corners) < MIN_TRACKS:
+    if corners is None:
+        return None
+    # Absolute Mindest-Struktur: Auf einfarbigen Wänden oder Himmel findet goodFeaturesToTrack sonst
+    # Kompressionsrauschen, dessen Bewegung zufällig ist.
+    strength = cv2.cornerMinEigenVal(before, 3)
+    xy = np.clip(corners.reshape(-1, 2).round().astype(int), 0, [before.shape[1] - 1, before.shape[0] - 1])
+    corners = corners[strength[xy[:, 1], xy[:, 0]] >= MIN_CORNER_STRENGTH]
+    if len(corners) < MIN_TRACKS:
         return None
     lk = dict(winSize=(21, 21), maxLevel=4)
     target, ok, _ = cv2.calcOpticalFlowPyrLK(before, after, corners, None, **lk)
@@ -298,6 +313,28 @@ def direction_label(t: np.ndarray | None) -> Direction | None:
     return "diagonal"       # z.B. W+D
 
 
+def _drop_static_points(start: np.ndarray, end: np.ndarray, rotation: np.ndarray, residuals: np.ndarray,
+                        camera: Camera):
+    """Entfernt Punkte, die stillstehen, obwohl sich die Kamera deutlich dreht.
+
+    Weltpunkte bewegen sich bei einer Drehung im Bild ungefähr so weit, wie die Drehung vorhersagt
+    (Laufen ändert das nur nach oben oder unten, aber nicht auf null). Bleibt ein Punkt stehen, gehört
+    er zu Waffenmodell, Arm oder HUD. Ohne diesen Schritt erscheint die ganze Drehung als Parallaxe –
+    in echten Aufnahmen war die "Körperbewegung" bei Flicks so ≈ 90 % der Drehgeschwindigkeit.
+    """
+    predicted = camera.project(camera.bearings(start) @ rotation.T)
+    expected = np.linalg.norm(predicted - start, axis=1)
+    if np.median(expected) < STATIC_CHECK_PX:
+        return start, end, rotation, residuals
+    actual = np.linalg.norm(end - start, axis=1)
+    world = actual >= STATIC_SHARE * expected
+    if world.all() or world.sum() < MIN_TRACKS:
+        return start, end, rotation, residuals
+    start, end = start[world], end[world]
+    rotation, residuals = robust_rotation(camera.bearings(start), camera.bearings(end))
+    return start, end, rotation, residuals
+
+
 def measure_pair(before: np.ndarray, after: np.ndarray, dt: float, camera: Camera, mask: np.ndarray) -> PairMotion | None:
     """Kameradrehung und Parallaxe-Rest zwischen zwei Szenen-Frames (oder None, wenn unsicher)."""
     if not 0 < dt <= MAX_PAIR_GAP:
@@ -312,6 +349,7 @@ def measure_pair(before: np.ndarray, after: np.ndarray, dt: float, camera: Camer
         keep, direction = consistent
         start, end = start[keep], end[keep]
     rotation, residuals = robust_rotation(camera.bearings(start), camera.bearings(end))
+    start, end, rotation, residuals = _drop_static_points(start, end, rotation, residuals, camera)
     translation = coherent_residual(start, residuals, (camera.width, camera.height))
     if translation is None or translation / dt > 400:  # zu wenig Punkte bzw. physikalisch unplausibel
         return None

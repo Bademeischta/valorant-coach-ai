@@ -46,9 +46,12 @@ HEAT_PERCENTILE = 70
 SEARCH_ROI: ROI = (0.30, 0.70, 1.0, 1.0)   # hier wird die Munitionsanzeige gesucht
 SEARCH_MAX_HEIGHT = 200
 MIN_AMMO_VOTES = 2
-STATIC_STD = 3.0
+STATIC_TOLERANCE = 6       # Grauwerte: so nah am Median gilt ein Pixel als unverändert
+STATIC_SHARE = 0.85        # … in mindestens diesem Anteil der Frames → Overlay, Arm, Waffe
+STATIC_TEXTURE = 20.0      # mittlerer Gradient, ab dem eine Stelle Struktur hat
 MIN_STATIC_FRAMES = 20
-MAX_STATIC_FRACTION = 0.25
+MAX_STATIC_FRAMES = 400
+MAX_STATIC_FRACTION = 0.35
 
 
 def _grid(size: tuple[int, int]) -> tuple[int, int]:
@@ -202,7 +205,8 @@ def prepare_setup(
         pre = [s for s in samples if t - PRE_WINDOW <= s.pts <= t - GUARD]
         post = [s for s in samples if t + 0.12 <= s.pts <= t + POST_WINDOW]
         if pre:
-            statics.append(pre[-1].scene)
+            # Mehrere Frames pro Fenster: Während einer Drehung ändert sich die Welt, Arm und HUD nicht
+            statics.extend(f.scene for f in pre[::2])
             # Für das Sichtfeld mehrere Bildpaare im Fenster: Ist der Ton versetzt, liegt die Drehung
             # (z.B. ein Flick) nicht direkt vor dem Geräusch.
             for end in pre[::-2][:3]:
@@ -247,8 +251,18 @@ def prepare_setup(
                 setup.hfov_deg, setup.sources["hfov"] = rule_hfov, "valorant"
 
     if len(statics) >= MIN_STATIC_FRAMES:
-        std = np.std(np.stack(statics).astype(np.float32), axis=0)
-        static = cv2.dilate((std < STATIC_STD).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+        # "Meistens unverändert" statt "nie verändert": Waffe und Arm zucken bei Schüssen und wippen
+        # beim Laufen, stehen aber die meiste Zeit an derselben Stelle.
+        step = max(1, len(statics) // MAX_STATIC_FRAMES)
+        stack = np.stack(statics[::step]).astype(np.int16)
+        median = np.median(stack, axis=0)
+        unchanged = (np.abs(stack - median) <= STATIC_TOLERANCE).mean(axis=0)
+        # Nur strukturierte Stellen zählen: Einfarbige Flächen sehen immer gleich aus, liefern aber
+        # ohnehin keine Verfolgungspunkte.
+        base = median.astype(np.float32)
+        grad = cv2.magnitude(cv2.Sobel(base, cv2.CV_32F, 1, 0), cv2.Sobel(base, cv2.CV_32F, 0, 1))
+        textured = cv2.blur(grad, (5, 5)) > STATIC_TEXTURE
+        static = cv2.dilate(((unchanged >= STATIC_SHARE) & textured).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
         fraction = float(static[base_mask > 0].mean()) if (base_mask > 0).any() else 0.0
         diagnostics["static_fraction"] = round(fraction, 3)
         if 0 < fraction <= MAX_STATIC_FRACTION:  # mehr wäre eher eine ruhige Szene als ein Overlay

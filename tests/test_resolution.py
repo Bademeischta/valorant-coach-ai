@@ -109,3 +109,20 @@ def test_valorant_fov_rule():
     assert valorant_hfov(16 / 9) == pytest.approx(103.0)
     assert valorant_hfov(1920 / 1324) == pytest.approx(91.4, abs=0.1)
     assert valorant_hfov(4 / 3) == pytest.approx(86.6, abs=0.1)
+
+
+@pytest.mark.parametrize("name,expected", [("drehen", "still"), ("flick", "still"), ("laufen", "moving")])
+def test_static_arm_does_not_turn_rotation_into_movement(tmp_path, name, expected):
+    # Echte Kalibrier-Clips: Bei Mausdrehung war die "Körperbewegung" ≈ 90 % der Drehung, weil Arm
+    # und Waffenmodell im Bild stillstehen, während sich die Welt dreht. Im Test: strukturierter Arm
+    # außerhalb des automatisch erkannten Waffenbereichs, Format wie 1920×1324.
+    shots = [1.0, 1.55, 2.1]
+    motion = {"drehen": lambda t: sp.CameraState(yaw_deg=40.0 * t),
+              "flick": sp.flick_before(shots), "laufen": sp.strafe()}[name]
+    video = sp.render(sp.Scenario(2.8, motion, own_shots=shots, arm=True, height=442, hfov=91.4), tmp_path / "arm.mp4")
+    info = probe_video(video)
+    candidates = analyze_audio(video).shot_candidates(100)
+    setup, _ = prepare_setup(info, candidates, Settings(_env_file=None))
+    events = [e for e in analyze_shots(info, candidates, setup).events if e["own"]]
+    assert len(events) == len(shots)
+    assert [e["movement"] for e in events] == [expected] * len(shots), events

@@ -52,6 +52,9 @@ class Scenario:
     frame_height: int | None = None  # > height → Letterbox (Balken oben/unten)
     # Ton gegenüber dem Bild versetzt (s, positiv = Ton zu spät), wie bei vielen Bildschirmaufnahmen
     audio_delay: float = 0.0
+    # Arm/Ärmel des Waffenmodells: strukturiert, bewegt sich NICHT mit der Kamera und zuckt beim Schuss
+    # nicht (liegt daher außerhalb des automatisch erkannten Waffenbereichs) – wie Teile echter HUDs
+    arm: bool = False
 
     def ammo_at(self, t: float) -> int:
         events = sorted([(s, "shot", 0) for s in self.own_shots] + [(r, "reload", n) for r, n in self.reloads])
@@ -114,6 +117,14 @@ def _render_scene(cam: CameraState, w: int = W, h: int = H, hfov: float = HFOV) 
     return out
 
 
+@lru_cache(maxsize=4)
+def _arm_texture(w: int, h: int) -> np.ndarray:
+    rng = np.random.default_rng(11)
+    noise = cv2.GaussianBlur(rng.integers(0, 255, (h, w), dtype=np.uint8), (0, 0), 1.5)
+    tex = cv2.normalize(noise, None, 40, 200, cv2.NORM_MINMAX)
+    return cv2.cvtColor(tex, cv2.COLOR_GRAY2BGR)
+
+
 def _draw_overlay(frame: np.ndarray, t: float, cam: CameraState, scenario: Scenario, ammo: int) -> None:
     # Waffenmodell unten rechts: wippt beim Laufen, springt beim Schuss
     bob_x = 4 * np.sin(2 * np.pi * 1.6 * t) if cam.moving else 0.0
@@ -138,6 +149,12 @@ def _draw_overlay(frame: np.ndarray, t: float, cam: CameraState, scenario: Scena
         cv2.line(frame, (x0 + ox, 240 + oy), (x1 + ox, 320 + oy), (120, 125, 130), 3)
     if any(0 <= t - s < 0.04 for s in scenario.own_shots):
         cv2.circle(frame, (px(462) + ox, 220 + oy), 26, (180, 240, 255), -1)
+    if scenario.arm:
+        arm = np.array([[px(x), y + oy_hud] for x, y in [[150, 300], [230, 215], [440, 200], [460, 300]]], dtype=np.int32)
+        region = np.zeros(frame.shape[:2], np.uint8)
+        cv2.fillPoly(region, [arm], 255)
+        texture = _arm_texture(frame.shape[1], frame.shape[0])
+        frame[region > 0] = texture[region > 0]
     # Munitionsanzeige auf HUD-Hintergrund
     ax, ay = scenario.ammo_box
     ay += oy_hud
