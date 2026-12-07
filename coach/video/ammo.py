@@ -228,6 +228,8 @@ MAX_STEP_GAP = 0.2       # Lücke zwischen letztem alten und erstem neuen Wert (
 SYNC_BEFORE = 0.06       # Ton darf etwas vor der Anzeige liegen …
 SYNC_AFTER = 0.04        # … oder minimal danach (Aufnahme-Versatz)
 MAX_SHOTS_PER_STEP = 5   # größere Sprünge nach unten = Waffenwechsel
+SYNC_RANGE = 0.25        # größter Ton-Bild-Versatz, nach dem gesucht wird (s)
+SYNC_TOLERANCE = 0.03    # kleinere Versätze deckt das Zuordnungsfenster ab
 
 
 @dataclass(frozen=True)
@@ -292,3 +294,31 @@ def confirm_shots(times: list[float], steps: list[AmmoStep], readable: list[bool
                 if result[i]["own"] is not True:
                     result[i] = {"own": False, "ammo_change": step.kind}
     return result
+
+
+def estimate_sync(times: list[float], steps: list[AmmoStep], limit: float = SYNC_RANGE) -> tuple[float | None, int]:
+    """Versatz zwischen Ton und Bild: (Geräusch − Munitionswechsel) in Sekunden, positiv = Ton zu spät.
+
+    Bildschirmaufnahmen (OBS & Co.) haben oft 50–150 ms Versatz zwischen Spielton und Bild. Jeder
+    Munitionsschritt um 1 zeigt, wann im Bild geschossen wurde; das eigene Schussgeräusch liegt dann
+    bei allen Schritten im selben Abstand, fremde Geräusche verteilen sich zufällig. Liefert
+    (Versatz oder None, Anzahl der stützenden Schritte).
+    """
+    sounds = np.sort(np.asarray(times, float))
+    singles = [s for s in steps if s.kind == "shot" and s.old - s.new == 1 and s.time - s.before_time <= MAX_STEP_GAP]
+    diffs: list[float] = []
+    for step in singles:
+        mid = (step.before_time + step.time) / 2
+        near = sounds[(sounds >= mid - limit) & (sounds <= mid + limit)]
+        diffs.extend((near - mid).tolist())
+    if len(singles) < 3 or not diffs:
+        return None, 0
+    edges = np.arange(-limit, limit + 1e-9, 0.01)
+    hist, _ = np.histogram(diffs, edges)
+    smooth = np.convolve(hist, np.ones(5), mode="same")  # ±20 ms
+    k = int(np.argmax(smooth))
+    center = (edges[k] + edges[k + 1]) / 2
+    support = [d for d in diffs if abs(d - center) <= 0.025]
+    if len(support) < max(3, 0.4 * len(singles)):
+        return None, len(support)
+    return float(np.median(support)), len(support)

@@ -73,6 +73,7 @@ def shot_metrics(
     events: list[dict] = []
     steps = []
     readable_ratio = 0.0
+    av_offset = 0.0
     setup = diagnostics = None
     if info.has_audio and candidates:
         setup, diagnostics = prepare_setup(info, candidates, settings, state.hfov_deg,
@@ -85,6 +86,7 @@ def shot_metrics(
         analysis = analyze_shots(info, candidates, setup, thr, own_mode=settings.own_shot_mode,
                                  thumbnail_dir=thumbnail_dir, progress=lambda f: report(0.2 + 0.8 * f))
         events, steps, readable_ratio = analysis.events, analysis.steps, analysis.readable_ratio
+        av_offset = analysis.av_offset
     report(1.0)
     own = group_shots(events)
     ignore_bob_after_recoil(own, thr)
@@ -134,6 +136,7 @@ def shot_metrics(
             "ammo_roi": [round(float(v), 3) for v in setup.ammo_roi],
             "ammo_votes": diagnostics.get("ammo_votes"),
             "static_fraction": diagnostics.get("static_fraction"),
+            "av_offset_ms": round(av_offset * 1000),
             "preview": preview_name,
         },
         "ammo": {

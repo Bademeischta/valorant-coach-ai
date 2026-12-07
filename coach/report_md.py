@@ -96,7 +96,8 @@ def _shots_lines(metric: dict) -> list[str]:
         lines.append(f"- Spielbild {x1 - x0}×{y1 - y0} ({geo['aspect']}:1)"
                      f"{', Balken abgeschnitten' if geo['letterboxed'] else ''} · Sichtfeld {setup['hfov_deg']}°"
                      f" ({setup['sources'].get('hfov')}) · Munitionsanzeige lesbar bei "
-                     f"{_pct(metric['ammo']['readable_ratio'])} der Geräusche")
+                     f"{_pct(metric['ammo']['readable_ratio'])} der Geräusche"
+                     + (f" · Ton {setup['av_offset_ms']:+d} ms versetzt (ausgeglichen)" if setup.get("av_offset_ms") else ""))
     if events := metric.get("events"):
         lines += ["", "### Eigene Schüsse", ""]
         for e in events:

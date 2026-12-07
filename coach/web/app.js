@@ -443,6 +443,7 @@ function setupInfo(metric, setup) {
     h("li", {}, `Sichtfeld ${setup.hfov_deg}° (${SOURCE[setup.sources.hfov] || setup.sources.hfov})`),
     h("li", {}, `Munitionsanzeige: ${SOURCE[setup.sources.ammo] || setup.sources.ammo}, lesbar bei ${fmtPct(ammo.readable_ratio || 0)} der Schussgeräusche`),
     h("li", {}, `Waffe: ${SOURCE[setup.sources.weapon] || setup.sources.weapon}`),
+    setup.av_offset_ms ? h("li", {}, `Ton ${setup.av_offset_ms > 0 ? "+" : ""}${setup.av_offset_ms} ms gegenüber dem Bild versetzt – automatisch ausgeglichen`) : null,
     setup.sources.static_overlay ? h("li", {}, "Statische Einblendungen (z.B. Wasserzeichen) ausgeblendet") : null,
     h("li", { class: "muted" }, "Rot = reagiert auf Schüsse, Grün = Bereich für die Bewegungsmessung. Im Bild steht die gelesene Munition."));
 }
@@ -757,13 +758,30 @@ const CAL_LABELS = {
 const pctOrDash = (v) => (Number.isFinite(v) ? fmtPct(v) : "–");
 
 function labelTable(perLabel) {
+  const tone = (v, good, warn) => v == null ? "" : v >= good ? "good-text" : v >= warn ? "warn-text" : "bad-text";
   const rows = Object.entries(perLabel || {}).map(([label, r]) => h("tr", {},
-    h("td", {}, (CAL_LABELS[label] || [label])[0]), h("td", {}, r.shots), h("td", {}, pctOrDash(r.own_detected)),
+    h("td", {}, (CAL_LABELS[label] || [label])[0]),
+    h("td", {}, r.bullets ?? r.shots),
+    h("td", { class: tone(r.own_detected, 0.85, 0.6) }, pctOrDash(r.own_detected)),
     h("td", {}, r.moving), h("td", {}, r.still), h("td", {}, r.unclear),
-    h("td", { class: r.correct >= 0.85 ? "good-text" : r.correct >= 0.7 ? "warn-text" : "bad-text" }, pctOrDash(r.correct))));
-  return h("table", { class: "cal-table" },
-    h("thead", {}, h("tr", {}, ["Clip-Art", "Schüsse", "per Munition bestätigt", "bewegt", "still", "unklar", "richtig"].map((t) => h("th", {}, t)))),
-    h("tbody", {}, rows));
+    h("td", { class: tone(r.correct, 0.85, 0.7) }, pctOrDash(r.correct))));
+  return h("div", {},
+    h("table", { class: "cal-table" },
+      h("thead", {}, h("tr", {}, ["Clip-Art", "Kugeln", "davon gefunden", "bewegt", "still", "unklar", "richtig"].map((t) => h("th", {}, t)))),
+      h("tbody", {}, rows)),
+    h("p", { class: "muted small" }, "Kugeln = laut Munitionsanzeige abgegeben, gefunden = davon einem Schussgeräusch zugeordnet."));
+}
+
+function clipDiagnostics(clips) {
+  const items = (clips || []).filter((c) => c.ammo).map((c) => {
+    const a = c.ammo;
+    return h("li", {},
+      h("b", {}, `${(CAL_LABELS[c.label] || [c.label])[0]}: `),
+      `Munition lesbar ${fmtPct(a.readable || 0)}, ${a.bullets} Kugeln, ${a.matched} gefunden, ${a.sounds} Geräusche, `,
+      `Anzeige ${a.source === "auto" ? "automatisch gefunden" : "Standardbereich (nicht gefunden)"}`,
+      a.av_offset_ms ? `, Ton ${a.av_offset_ms > 0 ? "+" : ""}${a.av_offset_ms} ms versetzt (ausgeglichen)` : "");
+  });
+  return items.length ? h("details", { class: "small" }, h("summary", {}, "Details pro Clip"), h("ul", { class: "setup-list" }, items)) : null;
 }
 
 function failureList(failures) {
@@ -785,6 +803,7 @@ function calibrationResult(result) {
       h("div", { class: "stat" }, h("b", {}, result.hfov_deg ? `${result.hfov_deg}°` : "–"), h("span", {}, "Sichtfeld (aus dem Flick-Clip)")),
       h("div", { class: "stat" }, h("b", {}, rep.viewmodel.used ? "ja" : "nein"), h("span", {}, "Waffen-Wippen genutzt"))),
     labelTable(rep.per_label),
+    clipDiagnostics(result.clips),
     h("p", { class: "muted small" },
       `Schwellen: still ≤ ${thr.still_translation_dps.toFixed(1)} °/s, bewegt ≥ ${thr.moving_translation_dps.toFixed(1)} °/s, `,
       `Flick ab ${Math.round(thr.flick_dps)} °/s.`,
@@ -862,7 +881,7 @@ async function showCalibration() {
       ? h("div", {},
         h("p", { class: "small" }, validation.passed ? h("span", { class: "chip good" }, "bestanden") : h("span", { class: "chip bad" }, "nicht bestanden"),
           ` am ${new Date(validation.created_at).toLocaleString("de-DE")} mit ${validation.clips.length} neuen Clips.`),
-        failureList(validation.failures), labelTable(validation.per_label))
+        failureList(validation.failures), labelTable(validation.per_label), clipDiagnostics(validation.clips))
       : h("p", { class: "muted" }, result?.passed ? "Noch nicht geprüft." : "Erst möglich, wenn die Kalibrierung bestanden ist."));
 
   const forms = [clipForm({

@@ -20,7 +20,7 @@ import cv2
 import numpy as np
 
 from coach.config import ROI, Settings
-from coach.video.ammo import read_numbers
+from coach.video.ammo import MAX_SHOTS_PER_STEP, read_numbers
 from coach.video.geometry import adapt_roi, crop_roi, detect_content, estimate_hfov
 from coach.video.probe import VideoInfo
 from coach.video.shots import (
@@ -199,17 +199,22 @@ def prepare_setup(
         post = [s for s in samples if t + 0.12 <= s.pts <= t + POST_WINDOW]
         if pre:
             statics.append(pre[-1].scene)
-            start = _partner(pre, pre[-1])
-            if start is not None:
-                tracked = track_points(start.scene, pre[-1].scene, base_mask)
-                if tracked is not None:
-                    pairs.append(tracked)
+            # Für das Sichtfeld mehrere Bildpaare im Fenster: Ist der Ton versetzt, liegt die Drehung
+            # (z.B. ein Flick) nicht direkt vor dem Geräusch.
+            for end in pre[::-2][:3]:
+                start = _partner(pre, end)
+                if start is not None:
+                    tracked = track_points(start.scene, end.scene, base_mask)
+                    if tracked is not None:
+                        pairs.append(tracked)
         if pre and post:
-            before = read_numbers(pre[-1].extra["search"], search=True)
+            # Frühestes Frame vor und eines deutlich nach dem Geräusch: so fällt der Schuss auch dann
+            # dazwischen, wenn Ton und Bild der Aufnahme um bis zu ~0,2 s versetzt sind.
+            before = read_numbers(pre[0].extra["search"], search=True)
             after = read_numbers(post[len(post) // 2].extra["search"], search=True)
             for rb in before:
                 for ra in after:
-                    if _iou(rb.box, ra.box) >= 0.3 and 1 <= rb.value - ra.value <= 3:
+                    if _iou(rb.box, ra.box) >= 0.3 and 1 <= rb.value - ra.value <= MAX_SHOTS_PER_STEP:
                         votes.append(rb.box)
 
     walk_windows(info, times, make, on_window, interval=1 / 30, progress=progress)

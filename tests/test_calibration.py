@@ -20,8 +20,12 @@ from coach.video.shots import load_calibration, load_thresholds
 from tests import synth_pov as sp
 
 SHOTS = [round(1.0 + 0.55 * k, 2) for k in range(10)]
-def _render_set(directory, offset=0.0):
+
+
+def _render_set(directory, offset=0.0, audio_delay=0.0):
+    """Range-Clips wie aus OBS: Ton leicht versetzt, dazu Treffer-/Bot-Geräusche nach jedem zweiten Schuss."""
     shots = [round(s + offset, 2) for s in SHOTS]
+    hits = [round(s + 0.2, 2) for s in shots[::2]]
     motions = {
         "still": sp.still(x=offset),
         "moving": sp.strafe(),
@@ -29,19 +33,20 @@ def _render_set(directory, offset=0.0):
         "counter_strafe": sp.counter_strafe_before(shots, run=0.3),
         "flick": sp.flick_before(shots),
     }
-    return {label: [sp.render(sp.Scenario(shots[-1] + 0.7, fn, own_shots=shots), directory / f"{label}.mp4")]
+    return {label: [sp.render(sp.Scenario(shots[-1] + 0.7, fn, own_shots=shots, enemy_shots=hits,
+                                          audio_delay=audio_delay), directory / f"{label}.mp4")]
             for label, fn in motions.items()}
 
 
 @pytest.fixture(scope="module")
 def range_clips(tmp_path_factory):
-    return _render_set(tmp_path_factory.mktemp("range"))
+    return _render_set(tmp_path_factory.mktemp("range"), audio_delay=0.07)
 
 
 @pytest.fixture(scope="module")
 def validation_clips(tmp_path_factory):
-    # Andere Aufnahmen: andere Schusszeiten, andere Position
-    return _render_set(tmp_path_factory.mktemp("range2"), offset=0.13)
+    # Andere Aufnahmen: andere Schusszeiten, andere Position, anderer Ton-Versatz
+    return _render_set(tmp_path_factory.mktemp("range2"), offset=0.13, audio_delay=-0.05)
 
 
 def _settings(tmp_path):
@@ -65,9 +70,12 @@ def test_calibration_passes_on_clean_range_clips(range_clips, tmp_path):
     thr = result["thresholds"]
     assert thr["still_translation_dps"] <= thr["moving_translation_dps"] < 40
     for label, row in result["report"]["per_label"].items():
-        assert row["shots"] == len(SHOTS), label
-        assert row["own_detected"] == 1.0, label  # jede Kugel per Munition bestätigt
+        # Geräusche > Kugeln (Treffer-Sounds), trotzdem 100 %: gemessen wird an den abgegebenen Kugeln
+        assert row["sounds"] == len(SHOTS) + 5 and row["bullets"] == len(SHOTS), (label, row)
+        assert row["shots"] == len(SHOTS) and row["own_detected"] == 1.0, (label, row)
         assert row["correct"] == 1.0, label
+    for clip in result["clips"]:  # 70 ms Ton-Versatz erkannt und ausgeglichen
+        assert clip["ammo"]["av_offset_ms"] == pytest.approx(70, abs=20), clip
     assert result["hfov_deg"] == pytest.approx(103, abs=2)  # aus dem Flick-Clip geschätzt
     assert result["aspect"] == pytest.approx(16 / 9, abs=0.01)  # gilt nur für Videos im selben Format
     assert "BESTANDEN" in format_report(result)
@@ -140,3 +148,17 @@ def test_hud_check_draws_regions_and_reads_ammo(range_clips, tmp_path):
     assert "Munitionsanzeige: auto" in proc.stdout
     expected = sp.Scenario(SHOTS[-1] + 0.7, sp.still(), own_shots=SHOTS).ammo_at(1.2)
     assert f"Munition bei 1.2 s gelesen: {expected}" in proc.stdout
+
+
+def test_failure_messages_name_the_ammo_problem():
+    from coach.calibration import _evaluate
+    from coach.video.shots import Thresholds
+
+    shots = [{"own": False, "translation_dps": 1.0, "viewmodel": None}] * 12
+    _, failures = _evaluate({"still": shots}, Thresholds(), "ammo", {"still": {"bullets": 0, "readable": 0.0}})
+    assert any("nicht gelesen" in f and "hud-check" in f for f in failures)
+    _, failures = _evaluate({"still": shots}, Thresholds(), "ammo", {"still": {"bullets": 0, "readable": 0.95}})
+    assert any("Unendliche Munition" in f for f in failures)
+    half = [{"own": True, "translation_dps": 1.0, "viewmodel": None}] * 5 + shots
+    _, failures = _evaluate({"still": half}, Thresholds(), "ammo", {"still": {"bullets": 10, "readable": 1.0}})
+    assert any("50% der abgegebenen Kugeln" in f for f in failures)

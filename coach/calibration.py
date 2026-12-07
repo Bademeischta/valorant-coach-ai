@@ -56,6 +56,7 @@ class ClipFeatures:
     shots: list[dict] = field(default_factory=list)
     hfov: float | None = None
     aspect: float | None = None
+    ammo: dict = field(default_factory=dict)  # Diagnose: Lesbarkeit, Kugeln laut Munition, Ton-Versatz
 
 
 def fingerprint(path: Path) -> str:
@@ -98,7 +99,18 @@ def collect_clip(path: Path, label: str, settings: Settings, fp: str = "") -> Cl
         raise CalibrationError(f"{path.name}: Keine Schussgeräusche gefunden.")
     setup, diagnostics = prepare_setup(info, onsets, settings)
     analysis = analyze_shots(info, onsets, setup, own_mode=settings.own_shot_mode)
-    return ClipFeatures(label, path, fp, analysis.events, diagnostics.get("hfov_estimate"), setup.geometry.aspect)
+    shot_steps = [s for s in analysis.steps if s.kind == "shot"]
+    ammo = {
+        "sounds": len(analysis.events),
+        "bullets": sum(s.old - s.new for s in shot_steps),          # laut Munitionsanzeige abgegeben
+        "matched": sum(1 for e in analysis.events if e.get("own")),  # davon einem Geräusch zugeordnet
+        "readable": round(analysis.readable_ratio, 3),
+        "reloads": sum(1 for s in analysis.steps if s.kind == "reload"),
+        "source": setup.sources.get("ammo"),
+        "votes": diagnostics.get("ammo_votes"),
+        "av_offset_ms": round(analysis.av_offset * 1000),
+    }
+    return ClipFeatures(label, path, fp, analysis.events, diagnostics.get("hfov_estimate"), setup.geometry.aspect, ammo)
 
 
 def best_split(positive: list[float], negative: list[float]) -> tuple[float, float]:
@@ -137,9 +149,30 @@ def _values(events: list[dict], key: str) -> list[float]:
     return [float(e[key]) for e in events if e.get(key) is not None]
 
 
-def _evaluate(by_label: dict[str, list[dict]], thresholds: Thresholds, own_mode: str) -> tuple[dict, list[str]]:
-    """Ergebnis pro Clip-Art mit gegebenen Schwellen und Liste der nicht erfüllten Qualitätsgrenzen."""
+def _ammo_totals(features: list[ClipFeatures]) -> dict[str, dict]:
+    """Munitions-Diagnose pro Clip-Art (über alle Clips der Art summiert)."""
+    totals: dict[str, dict] = {}
+    for f in features:
+        t = totals.setdefault(f.label, {"sounds": 0, "bullets": 0, "matched": 0, "readable_sum": 0.0})
+        a = f.ammo or {}
+        t["sounds"] += a.get("sounds", len(f.shots))
+        t["bullets"] += a.get("bullets", 0)
+        t["matched"] += a.get("matched", 0)
+        t["readable_sum"] += a.get("readable", 0.0) * a.get("sounds", len(f.shots))
+    for t in totals.values():
+        t["readable"] = t.pop("readable_sum") / t["sounds"] if t["sounds"] else 0.0
+    return totals
+
+
+def _evaluate(by_label: dict[str, list[dict]], thresholds: Thresholds, own_mode: str,
+              ammo: dict[str, dict] | None = None) -> tuple[dict, list[str]]:
+    """Ergebnis pro Clip-Art mit gegebenen Schwellen und Liste der nicht erfüllten Qualitätsgrenzen.
+
+    Die Munitions-Quote bezieht sich auf die Kugeln, die laut Anzeige abgegeben wurden – nicht auf
+    alle Geräusche. In echten Clips gibt es viele andere Knalle (Treffer, Bots, Nachladen, Schritte).
+    """
     per_label, failures = {}, []
+    ammo = ammo or {}
     for label, shots in by_label.items():
         if not shots:
             continue
@@ -147,9 +180,14 @@ def _evaluate(by_label: dict[str, list[dict]], thresholds: Thresholds, own_mode:
         states = [classify_movement(e.get("translation_dps"), e.get("viewmodel"), thresholds) for e in confirmed]
         expected = "moving" if label == "moving" else "still"
         known = [s for s in states if s != "unclear"]
+        totals = ammo.get(label, {})
+        bullets = totals.get("bullets", 0)
         row = {
-            "shots": len(shots),
-            "own_detected": round(len(confirmed) / len(shots), 3),
+            "sounds": len(shots),
+            "bullets": bullets,
+            "shots": len(confirmed),
+            "own_detected": round(min(1.0, len(confirmed) / bullets), 3) if bullets else None,
+            "readable": round(totals["readable"], 3) if "readable" in totals else None,
             "moving": states.count("moving"),
             "still": states.count("still"),
             "unclear": states.count("unclear"),
@@ -157,8 +195,15 @@ def _evaluate(by_label: dict[str, list[dict]], thresholds: Thresholds, own_mode:
         }
         per_label[label] = row
         name = LABELS[label]
-        if own_mode != "spike" and row["own_detected"] < MIN_CONFIRMED:
-            failures.append(f"{name}: nur {row['own_detected']:.0%} der Schüsse über die Munition bestätigt")
+        if own_mode != "spike":
+            if not bullets and (row["readable"] or 0) < 0.5:
+                failures.append(f"{name}: Munitionsanzeige nicht gelesen (nur {row['readable'] or 0:.0%} der Geräusche) "
+                                "– Clip mit `hud-check` prüfen")
+            elif not bullets:
+                failures.append(f"{name}: Munition sinkt nicht – in der Range „Unendliche Munition“ ausschalten")
+            elif row["own_detected"] < MIN_CONFIRMED:
+                failures.append(f"{name}: nur {row['own_detected']:.0%} der abgegebenen Kugeln ({bullets}) einem "
+                                "Schussgeräusch zugeordnet")
         if len(known) < MIN_MEASURED:
             failures.append(f"{name}: nur {len(known)} messbare Schüsse (mindestens {MIN_MEASURED})")
         if row["correct"] is not None and row["correct"] < MIN_CORRECT:
@@ -231,7 +276,7 @@ def calibrate(
         still_bob=None if bob_still is None else round(bob_still, 4),
         flick_dps=round(flick_t, 1),
     )
-    per_label, failures = _evaluate(by_label, thresholds, own_mode)
+    per_label, failures = _evaluate(by_label, thresholds, own_mode, _ammo_totals(features))
     if separation < MIN_SEPARATION:
         failures.insert(0, f"Laufen und Stehen lassen sich nicht sicher trennen (Trennschärfe {separation:.0%}, "
                            f"nötig {MIN_SEPARATION:.0%})")
@@ -256,8 +301,7 @@ def calibrate(
             "flick": {"threshold": thresholds.flick_dps, "accuracy": None if flick_acc is None else round(flick_acc, 3)},
             "per_label": per_label,
         },
-        "clips": [{"video": f.video.name, "label": f.label, "shots": len(f.shots), "fingerprint": f.fingerprint}
-                  for f in features],
+        "clips": [_clip_info(f) for f in features],
         "validation": None,
     }
 
@@ -277,7 +321,8 @@ def validate(
     data = json.loads(path.read_text(encoding="utf-8"))
     known = {c["fingerprint"]: c["video"] for c in data.get("clips", []) if c.get("fingerprint")}
     features, by_label = _collect(clips, settings, progress, known=known)
-    per_label, failures = _evaluate(by_label, state.thresholds, data.get("own_mode", settings.own_shot_mode))
+    per_label, failures = _evaluate(by_label, state.thresholds, data.get("own_mode", settings.own_shot_mode),
+                                    _ammo_totals(features))
     aspect = _aspect(features)
     if aspect is None or (state.aspect is not None and state.for_aspect(aspect) is not state):
         failures.insert(0, "Die Prüf-Clips haben ein anderes Seitenverhältnis als die Kalibrier-Clips – "
@@ -287,12 +332,16 @@ def validate(
         "passed": not failures,
         "failures": failures,
         "per_label": per_label,
-        "clips": [{"video": f.video.name, "label": f.label, "shots": len(f.shots), "fingerprint": f.fingerprint}
-                  for f in features],
+        "clips": [_clip_info(f) for f in features],
     }
     data["validation"] = validation
     save_calibration(data, path)
     return validation
+
+
+def _clip_info(f: ClipFeatures) -> dict:
+    return {"video": f.video.name, "label": f.label, "shots": len(f.shots), "fingerprint": f.fingerprint,
+            "aspect": None if f.aspect is None else round(f.aspect, 3), "ammo": f.ammo}
 
 
 def _aspect(features: list[ClipFeatures]) -> float | None:
@@ -325,13 +374,30 @@ def _pct(value: float | None) -> str:
 
 
 def _table(per_label: dict) -> list[str]:
-    lines = [f"{'Clip-Art':<22}{'Schüsse':>8}{'bestätigt':>11}{'bewegt':>8}{'still':>7}{'unklar':>8}{'richtig':>9}"]
+    lines = [f"{'Clip-Art':<22}{'Kugeln':>8}{'gefunden':>10}{'bewegt':>8}{'still':>7}{'unklar':>8}{'richtig':>9}"]
     for label, row in per_label.items():
         lines.append(
-            f"{LABELS[label]:<22}{row['shots']:>8}{_pct(row['own_detected']):>11}{row['moving']:>8}"
+            f"{LABELS[label]:<22}{row.get('bullets', row['shots']):>8}{_pct(row['own_detected']):>10}{row['moving']:>8}"
             f"{row['still']:>7}{row['unclear']:>8}{_pct(row['correct']):>9}"
         )
+    lines.append("Kugeln = laut Munitionsanzeige abgegeben, gefunden = davon einem Schussgeräusch zugeordnet")
     return lines
+
+
+def _clip_lines(clips: list[dict]) -> list[str]:
+    lines = []
+    for clip in clips:
+        a = clip.get("ammo") or {}
+        if not a:
+            continue
+        offset = a.get("av_offset_ms") or 0
+        lines.append(
+            f"- {clip['video']} ({LABELS.get(clip['label'], clip['label'])}): Munition lesbar {_pct(a.get('readable'))}, "
+            f"{a.get('bullets', 0)} Kugeln, {a.get('matched', 0)} gefunden, {a.get('sounds', 0)} Geräusche, "
+            f"Anzeige {'automatisch gefunden' if a.get('source') == 'auto' else 'Standardbereich'}"
+            + (f", Ton {offset:+d} ms versetzt (ausgeglichen)" if offset else "")
+        )
+    return ["", "Pro Clip:", *lines] if lines else []
 
 
 def format_report(result: dict) -> str:
@@ -347,6 +413,7 @@ def format_report(result: dict) -> str:
         f"Sichtfeld:          {result['hfov_deg']} °" if result.get("hfov_deg") else "Sichtfeld:          nicht geschätzt (Flick-Clip hilft)",
         "",
         *_table(rep["per_label"]),
+        *_clip_lines(result.get("clips", [])),
     ]
     if result["failures"]:
         lines += ["", "Nicht erfüllt:"] + [f"- {f}" for f in result["failures"]]
@@ -358,7 +425,8 @@ def format_report(result: dict) -> str:
 
 def format_validation(validation: dict) -> str:
     status = "BESTANDEN – Coaching-Urteile sind freigeschaltet" if validation["passed"] else "NICHT BESTANDEN – keine Urteile"
-    lines = [f"Prüfung an separaten Aufnahmen: {status}", "", *_table(validation["per_label"])]
+    lines = [f"Prüfung an separaten Aufnahmen: {status}", "", *_table(validation["per_label"]),
+             *_clip_lines(validation.get("clips", []))]
     if validation["failures"]:
         lines += ["", "Nicht erfüllt:"] + [f"- {f}" for f in validation["failures"]]
     return "\n".join(lines)

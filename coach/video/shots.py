@@ -29,7 +29,7 @@ import cv2
 import numpy as np
 
 from coach.config import ROI
-from coach.video.ammo import AmmoStep, ammo_steps, confirm_shots, read_magazine
+from coach.video.ammo import SYNC_TOLERANCE, AmmoStep, ammo_steps, confirm_shots, estimate_sync, read_magazine
 from coach.video.geometry import FrameGeometry, crop_roi
 from coach.video.probe import VideoInfo
 
@@ -600,6 +600,8 @@ class ShotAnalysis:
     steps: list[AmmoStep]
     readable_ratio: float      # Anteil der Geräusche mit lesbarer Munitionsanzeige
     ammo_readings: int
+    av_offset: float = 0.0     # ausgeglichener Ton-Bild-Versatz in s (positiv = Ton zu spät)
+    sync_support: int = 0      # Munitionsschritte, die den Versatz stützen
 
 
 def analyze_shots(
@@ -615,11 +617,49 @@ def analyze_shots(
 ) -> ShotAnalysis:
     """Wertet jeden Zeitpunkt in `times` aus (Reihenfolge = Eingabe).
 
-    own_mode "ammo": eigener Schuss nur bei fallender Munition (Standard).
+    own_mode "ammo": eigener Schuss nur bei fallender Munition (Standard). Ist der Ton gegenüber
+    dem Bild versetzt (typisch bei Bildschirmaufnahmen), wird der Versatz an den Munitionswechseln
+    gemessen und die Auswertung mit korrigierten Zeiten wiederholt – sonst würden eigene Schüsse
+    nicht bestätigt und die Bewegung im falschen Moment gemessen. Die Zeiten der Ergebnisse sind
+    dann Bildzeiten.
     own_mode "spike": Notfall ohne lesbare Anzeige – Sprung im Waffen-/Munitionsbereich (experimentell,
     zählt auch Nachladen).
     """
     thr = thresholds or Thresholds()
+    report = progress or (lambda _f: None)
+    analysis, thumbs = _analyze_pass(info, times, setup, thr, own_mode, thumbnail_dir is not None,
+                                     lambda f: report(0.6 * f))
+    if own_mode != "spike":
+        offset, support = estimate_sync(times, analysis.steps)
+        if offset is not None and abs(offset) > SYNC_TOLERANCE:
+            shifted = [t - offset for t in times]
+            analysis, thumbs = _analyze_pass(info, shifted, setup, thr, own_mode, thumbnail_dir is not None,
+                                             lambda f: report(0.6 + 0.4 * f))
+            analysis.av_offset, analysis.sync_support = offset, support
+    report(1.0)
+
+    if thumbnail_dir is not None:
+        thumbnail_dir.mkdir(parents=True, exist_ok=True)
+        saved = 0
+        for i, event in enumerate(analysis.events):
+            if event["own"] and i in thumbs and saved < max_thumbnails:
+                name = f"s{i:04d}.jpg"
+                (thumbnail_dir / name).write_bytes(thumbs[i])
+                event["thumb"] = name
+                saved += 1
+    return analysis
+
+
+def _analyze_pass(
+    info: VideoInfo,
+    times: list[float],
+    setup: ShotSetup,
+    thr: Thresholds,
+    own_mode: str,
+    with_thumbs: bool,
+    progress: Callable[[float], None],
+) -> tuple[ShotAnalysis, dict[int, bytes]]:
+    """Ein Durchgang über alle Zeitpunkte. Thumbnails sind nach Index in `analysis.events` sortiert."""
     camera = setup.camera()
     mask = setup.mask()
     events: list[dict | None] = [None] * len(times)
@@ -630,7 +670,7 @@ def analyze_shots(
         event = {"time": round(t, 3), **evaluate_movement(t, samples, camera, mask, thr), "own_score": _spike(t, samples)}
         for s in samples:
             readings.setdefault(round(s.pts, 4), s.ammo_value)
-        if thumbnail_dir is not None:
+        if with_thumbs:
             before = [s for s in samples if s.pts <= t - GUARD and s.thumb is not None]
             if before:
                 ok, buf = cv2.imencode(".jpg", before[-1].thumb, [cv2.IMWRITE_JPEG_QUALITY, 72])
@@ -638,7 +678,7 @@ def analyze_shots(
                     thumbs[index] = buf.tobytes()
         events[index] = event
 
-    walk_windows(info, times, lambda pts, frame: make_sample(pts, frame, setup, thumbs=thumbnail_dir is not None),
+    walk_windows(info, times, lambda pts, frame: make_sample(pts, frame, setup, thumbs=with_thumbs),
                  on_window, progress=progress)
 
     series = sorted(readings.items())
@@ -665,20 +705,11 @@ def analyze_shots(
             event["own"] = confirmation["own"]
             event["ammo_change"] = confirmation["ammo_change"]
 
-    if thumbnail_dir is not None:
-        thumbnail_dir.mkdir(parents=True, exist_ok=True)
-        saved = 0
-        for i, event in enumerate(events):
-            if event and event["own"] and i in thumbs and saved < max_thumbnails:
-                name = f"s{i:04d}.jpg"
-                (thumbnail_dir / name).write_bytes(thumbs[i])
-                event["thumb"] = name
-                saved += 1
-
-    final = [e for e in events if e is not None]
-    return ShotAnalysis(
-        events=final,
+    kept = [i for i, e in enumerate(events) if e is not None]
+    analysis = ShotAnalysis(
+        events=[events[i] for i in kept],
         steps=steps,
         readable_ratio=sum(readable) / len(readable) if readable else 0.0,
         ammo_readings=sum(1 for _, v in series if v is not None),
     )
+    return analysis, {pos: thumbs[i] for pos, i in enumerate(kept) if i in thumbs}

@@ -50,6 +50,8 @@ class Scenario:
     height: int = H
     hfov: float = HFOV
     frame_height: int | None = None  # > height → Letterbox (Balken oben/unten)
+    # Ton gegenüber dem Bild versetzt (s, positiv = Ton zu spät), wie bei vielen Bildschirmaufnahmen
+    audio_delay: float = 0.0
 
     def ammo_at(self, t: float) -> int:
         events = sorted([(s, "shot", 0) for s in self.own_shots] + [(r, "reload", n) for r, n in self.reloads])
@@ -152,11 +154,11 @@ def _audio(scenario: Scenario) -> bytes:
     rng = np.random.default_rng(3)
     audio = rng.normal(0, 0.004, n)
     for s in [*scenario.own_shots, *scenario.enemy_shots]:
-        i = int(s * SAMPLE_RATE)
+        i = int((s + scenario.audio_delay) * SAMPLE_RATE)
         length = int(0.012 * SAMPLE_RATE)
         audio[i : i + length] += rng.uniform(-0.9, 0.9, min(length, n - i))
     for r, _ in scenario.reloads:  # Magazin rastet ein: kurzer, lauter Klick
-        i = int(r * SAMPLE_RATE)
+        i = int((r + scenario.audio_delay) * SAMPLE_RATE)
         length = int(0.006 * SAMPLE_RATE)
         audio[i : i + length] += rng.uniform(-0.7, 0.7, min(length, n - i))
     return (np.clip(audio, -1, 1) * 32767).astype(np.int16).tobytes()
