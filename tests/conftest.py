@@ -67,3 +67,15 @@ POV_SHOTS = {
     "counter_strafe": [6.2],
     "enemy": [7.2],
 }
+
+
+def shot_events(video, times, settings=None, thresholds=None):
+    """Hilfsfunktion: Vorbereitung + Schussanalyse für einzelne Zeitpunkte."""
+    from coach.video.hud_detect import prepare_setup
+    from coach.video.probe import probe_video
+    from coach.video.shots import analyze_shots
+
+    settings = settings or Settings(_env_file=None)
+    info = probe_video(video)
+    setup, _ = prepare_setup(info, list(times), settings)
+    return analyze_shots(info, list(times), setup, thresholds).events

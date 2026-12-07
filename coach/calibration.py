@@ -1,14 +1,16 @@
-"""Kalibrierung der Schussanalyse mit eigenen Range-Aufnahmen.
+"""Kalibrierung und Prüfung der Schussanalyse mit eigenen Range-Aufnahmen.
 
-Du nimmst in der Range kurze Clips auf, in denen du jeweils nur eine Sache machst
-(stehend schießen, im Laufen schießen, Counter-Strafe, Flick). Weil das Etikett jedes
-Clips bekannt ist, lassen sich daraus die Schwellen ablesen, die deine Aufnahme-
-Einstellungen (Auflösung, HUD, Bildrate) am besten trennen – und man sieht, wie
-zuverlässig die Messung bei dir ist.
+1. **Kalibrieren:** Kurze Range-Clips mit bekanntem Etikett (stehend, laufend, Counter-Strafe,
+   Flick). Daraus werden die Schwellen bestimmt. Die Kalibrierung wird nur aktiv, wenn sie eine
+   Qualitätsprüfung besteht – sonst wird sie gespeichert, aber nicht verwendet.
+2. **Prüfen:** Neue, separate Aufnahmen (andere Dateien) werden mit den Schwellen ausgewertet.
+   Erst wenn diese Prüfung besteht, erscheinen im Report Coaching-Urteile. Vorher sind alle
+   Zahlen ausdrücklich experimentell.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import time
@@ -21,10 +23,11 @@ import numpy as np
 
 from coach.config import Settings
 from coach.video.audio import analyze_audio
-from coach.video.hud_detect import detect_hud_regions
-from coach.video.hud_overlay import save_hud_overlay
+from coach.video.hud_detect import prepare_setup
+from coach.video.frames import extract_frame
+from coach.video.hud_overlay import read_ammo_at, save_hud_overlay
 from coach.video.probe import probe_video
-from coach.video.shots import Thresholds, analyze_shots, classify_movement
+from coach.video.shots import ASPECT_TOLERANCE, CALIBRATION_VERSION, Thresholds, analyze_shots, classify_movement, load_calibration
 
 LABELS: dict[str, str] = {
     "still": "Stehend geschossen",
@@ -32,8 +35,13 @@ LABELS: dict[str, str] = {
     "counter_strafe": "Counter-Strafe",
     "flick": "Flick, dann Schuss",
 }
-MIN_SHOTS = 5
-MIN_ACCURACY = 0.75
+MIN_SHOTS = 5             # darunter ist keine Auswertung möglich
+# Qualitätsgrenze: so gut muss es sein, damit Schwellen bzw. Urteile verwendet werden
+MIN_SEPARATION = 0.90     # Trennschärfe Laufen vs. Stehen (Balanced Accuracy)
+MIN_CORRECT = 0.85        # Anteil richtig eingeordneter Schüsse pro Clip-Art
+MIN_CONFIRMED = 0.85      # Anteil der Schüsse, die über die Munition bestätigt wurden
+MAX_UNCLEAR = 0.30        # höchstens so viele "unklar" pro Clip-Art
+MIN_MEASURED = 8          # mindestens so viele gemessene Schüsse pro Clip-Art
 
 
 class CalibrationError(ValueError):
@@ -44,21 +52,42 @@ class CalibrationError(ValueError):
 class ClipFeatures:
     label: str
     video: Path
+    fingerprint: str
     shots: list[dict] = field(default_factory=list)
-    quiet: list[dict] = field(default_factory=list)
+    hfov: float | None = None
+    aspect: float | None = None
 
 
-def quiet_times(onsets: list[float], duration: float, count: int, gap: float = 0.5) -> list[float]:
-    """Zeitpunkte ohne Geräusch in der Nähe – Gegenbeispiele für die Eigen-Schuss-Erkennung."""
-    grid = np.arange(0.5, max(0.5, duration - 0.5), 0.1)
-    onset_arr = np.asarray(onsets) if onsets else np.asarray([-99.0])
-    free = [float(t) for t in grid if np.min(np.abs(onset_arr - t)) >= gap]
-    if len(free) <= count:
-        return free
-    return [free[int(i)] for i in np.linspace(0, len(free) - 1, count)]
+def fingerprint(path: Path) -> str:
+    """Inhalts-Prüfsumme – erkennt denselben Clip auch unter anderem Namen."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
-def collect_clip(path: Path, label: str, settings: Settings) -> ClipFeatures:
+def _check_duplicates(todo: list[tuple[str, Path]], known: dict[str, str] | None = None) -> dict[Path, str]:
+    prints: dict[Path, str] = {}
+    seen: dict[str, tuple[str, Path]] = {}
+    for label, path in todo:
+        fp = fingerprint(path)
+        if fp in seen:
+            other_label, other_path = seen[fp]
+            raise CalibrationError(
+                f"Derselbe Clip wurde mehrfach eingereicht ({other_path.name} als „{LABELS.get(other_label, other_label)}“ "
+                f"und {path.name} als „{LABELS.get(label, label)}“). Jede Clip-Art braucht eine eigene Aufnahme."
+            )
+        if known and fp in known:
+            raise CalibrationError(
+                f"{path.name} wurde schon zum Kalibrieren verwendet. Für die Prüfung braucht es neue, separate Aufnahmen."
+            )
+        seen[fp] = (label, path)
+        prints[path] = fp
+    return prints
+
+
+def collect_clip(path: Path, label: str, settings: Settings, fp: str = "") -> ClipFeatures:
     if label not in LABELS:
         raise CalibrationError(f"Unbekanntes Etikett: {label}")
     info = probe_video(path)
@@ -67,14 +96,9 @@ def collect_clip(path: Path, label: str, settings: Settings) -> ClipFeatures:
     onsets = analyze_audio(path).onsets
     if not onsets:
         raise CalibrationError(f"{path.name}: Keine Schussgeräusche gefunden.")
-    quiet = quiet_times(onsets, info.duration, count=min(60, max(10, len(onsets))))
-    events = analyze_shots(
-        info, onsets + quiet,
-        weapon_roi=settings.weapon_roi, ammo_roi=settings.ammo_roi,
-        minimap_roi=settings.minimap_roi, killfeed_roi=settings.killfeed_roi,
-        hfov_deg=settings.hfov_deg,
-    )
-    return ClipFeatures(label, path, events[: len(onsets)], events[len(onsets) :])
+    setup, diagnostics = prepare_setup(info, onsets, settings)
+    analysis = analyze_shots(info, onsets, setup, own_mode=settings.own_shot_mode)
+    return ClipFeatures(label, path, fp, analysis.events, diagnostics.get("hfov_estimate"), setup.geometry.aspect)
 
 
 def best_split(positive: list[float], negative: list[float]) -> tuple[float, float]:
@@ -87,7 +111,6 @@ def best_split(positive: list[float], negative: list[float]) -> tuple[float, flo
     best_t, best_acc = float(candidates[0]), -1.0
     for t in candidates:
         acc = 0.5 * (np.mean(pos >= t) + np.mean(neg < t))
-        # Bei Gleichstand die Schwelle in der Mitte der Lücke bevorzugen (stabiler)
         if acc > best_acc + 1e-9:
             best_t, best_acc = float(t), float(acc)
     return best_t, best_acc
@@ -114,107 +137,172 @@ def _values(events: list[dict], key: str) -> list[float]:
     return [float(e[key]) for e in events if e.get(key) is not None]
 
 
+def _evaluate(by_label: dict[str, list[dict]], thresholds: Thresholds, own_mode: str) -> tuple[dict, list[str]]:
+    """Ergebnis pro Clip-Art mit gegebenen Schwellen und Liste der nicht erfüllten Qualitätsgrenzen."""
+    per_label, failures = {}, []
+    for label, shots in by_label.items():
+        if not shots:
+            continue
+        confirmed = [e for e in shots if e.get("own")] if own_mode != "spike" else list(shots)
+        states = [classify_movement(e.get("translation_dps"), e.get("viewmodel"), thresholds) for e in confirmed]
+        expected = "moving" if label == "moving" else "still"
+        known = [s for s in states if s != "unclear"]
+        row = {
+            "shots": len(shots),
+            "own_detected": round(len(confirmed) / len(shots), 3),
+            "moving": states.count("moving"),
+            "still": states.count("still"),
+            "unclear": states.count("unclear"),
+            "correct": round(sum(1 for s in known if s == expected) / len(known), 3) if known else None,
+        }
+        per_label[label] = row
+        name = LABELS[label]
+        if own_mode != "spike" and row["own_detected"] < MIN_CONFIRMED:
+            failures.append(f"{name}: nur {row['own_detected']:.0%} der Schüsse über die Munition bestätigt")
+        if len(known) < MIN_MEASURED:
+            failures.append(f"{name}: nur {len(known)} messbare Schüsse (mindestens {MIN_MEASURED})")
+        if row["correct"] is not None and row["correct"] < MIN_CORRECT:
+            failures.append(f"{name}: nur {row['correct']:.0%} richtig eingeordnet")
+        if states and row["unclear"] / len(states) > MAX_UNCLEAR:
+            failures.append(f"{name}: {row['unclear']} von {len(states)} Schüssen unklar")
+    return per_label, failures
+
+
+def _collect(clips: dict[str, list[Path]], settings: Settings, progress, known: dict | None = None):
+    todo = [(label, Path(p)) for label, paths in clips.items() for p in paths]
+    prints = _check_duplicates(todo, known)
+    features = []
+    for i, (label, path) in enumerate(todo):
+        if progress:
+            progress(0.05 + 0.9 * i / len(todo), f"Werte Clip {i + 1}/{len(todo)} aus ({LABELS.get(label, label)}) …")
+        features.append(collect_clip(path, label, settings, prints[path]))
+    by_label: dict[str, list[dict]] = {label: [] for label in LABELS}
+    for f in features:
+        by_label[f.label].extend(f.shots)
+    for label, shots in by_label.items():
+        if clips.get(label) and len(shots) < MIN_SHOTS:
+            raise CalibrationError(f"Zu wenige Schüsse für „{LABELS[label]}“ ({len(shots)}, mindestens {MIN_SHOTS}).")
+    return features, by_label
+
+
 def calibrate(
     clips: dict[str, list[Path]],
     settings: Settings,
     progress: Callable[[float, str], None] | None = None,
 ) -> dict:
     if not clips.get("still") or not clips.get("moving"):
-        raise CalibrationError("Mindestens je ein Clip 'stehend' (--still) und 'im Laufen' (--moving) wird gebraucht.")
-    todo = [(label, Path(p)) for label, paths in clips.items() for p in paths]
-    features = []
-    for i, (label, path) in enumerate(todo):
-        if progress:
-            progress(0.05 + 0.9 * i / len(todo), f"Werte Clip {i + 1}/{len(todo)} aus ({LABELS.get(label, label)}) …")
-        features.append(collect_clip(path, label, settings))
-    by_label: dict[str, list[dict]] = {label: [] for label in LABELS}
-    for f in features:
-        by_label[f.label].extend(f.shots)
-    for label, shots in by_label.items():
-        if clips.get(label) and len(shots) < MIN_SHOTS:
-            raise CalibrationError(f"Zu wenige Schüsse für '{LABELS[label]}' ({len(shots)}, mindestens {MIN_SHOTS}).")
+        raise CalibrationError("Mindestens je ein Clip „stehend“ (--still) und „im Laufen“ (--moving) wird gebraucht.")
+    features, by_label = _collect(clips, settings, progress)
+    own_mode = settings.own_shot_mode
+    usable = {label: [e for e in shots if e.get("own")] if own_mode != "spike" else shots
+              for label, shots in by_label.items()}
 
-    defaults = Thresholds()
-    warnings: list[str] = []
-
-    # 1) Eigener Schuss: Sprung im Waffen-/Munitionsbereich bei Schüssen vs. ruhige Momente
-    all_shots = [e for f in features for e in f.shots]
-    all_quiet = [e for f in features for e in f.quiet]
-    own_thr, own_acc = best_split(_values(all_shots, "own_score"), _values(all_quiet, "own_score"))
-    own_thr = max(own_thr, 1.2)
-    if own_acc < MIN_ACCURACY:
-        warnings.append("Eigene Schüsse lassen sich kaum erkennen – prüfe mit `hud-check`, ob Waffen- und Munitionsbereich passen.")
-
-    # 2) Bewegung: Parallaxe-Rest im Laufen vs. stehend/Counter-Strafe/Flick
-    moving_shots = by_label["moving"]
-    still_shots = by_label["still"] + by_label["counter_strafe"] + by_label["flick"]
+    # Bewegung: Parallaxe-Rest im Laufen vs. stehend/Counter-Strafe/Flick (nur bestätigte Schüsse)
+    moving_shots = usable["moving"]
+    still_shots = usable["still"] + usable["counter_strafe"] + usable["flick"]
     trans_pos, trans_neg = _values(moving_shots, "translation_dps"), _values(still_shots, "translation_dps")
     if len(trans_pos) < 3 or len(trans_neg) < 3:
-        raise CalibrationError("Zu wenige messbare Schüsse für die Bewegungserkennung – Szene mit mehr Struktur wählen (nicht gegen eine leere Wand).")
-    still_t, moving_t, trans_acc = band(trans_pos, trans_neg)
-    if trans_acc < MIN_ACCURACY:
-        warnings.append("Laufen und Stehen lassen sich über die Bildbewegung nicht zuverlässig trennen.")
+        raise CalibrationError(
+            "Zu wenige messbare, bestätigte Schüsse für die Bewegungserkennung. Prüfe mit `hud-check`, ob die "
+            "Munitionsanzeige gelesen wird, und nimm eine Szene mit Struktur auf (keine leere Wand)."
+        )
+    still_t, moving_t, separation = band(trans_pos, trans_neg)
 
-    # 3) Wippen der Waffe: nur verwenden, wenn es wirklich trennt
+    # Wippen der Waffe: nur verwenden, wenn es wirklich trennt
     bob_pos, bob_neg = _values(moving_shots, "viewmodel"), _values(still_shots, "viewmodel")
-    bob_still = bob_moving = None
-    bob_acc = None
+    bob_still = bob_moving = bob_acc = None
     if len(bob_pos) >= 3 and len(bob_neg) >= 3:
         b_still, b_moving, bob_acc = band(bob_pos, bob_neg)
-        if bob_acc >= 0.85:
+        if bob_acc >= 0.9:
             bob_still, bob_moving = b_still, b_moving
 
-    # 4) Flick: Kameradrehung bei Flick-Schüssen vs. ruhigen Schüssen
-    flick_t, flick_acc = defaults.flick_dps, None
-    if by_label["flick"]:
-        rot_neg = _values(by_label["still"] + by_label["counter_strafe"], "rotation_dps")
-        rot_pos = _values(by_label["flick"], "rotation_dps")
-        if rot_pos and rot_neg:
-            flick_t, flick_acc = best_split(rot_pos, rot_neg)
-            flick_t = max(flick_t, 30.0)
+    # Flick: Kameradrehung bei Flick-Schüssen vs. ruhigen Schüssen
+    flick_t, flick_acc = Thresholds().flick_dps, None
+    rot_pos = _values(usable["flick"], "rotation_dps")
+    rot_neg = _values(usable["still"] + usable["counter_strafe"], "rotation_dps")
+    if rot_pos and rot_neg:
+        flick_t, flick_acc = best_split(rot_pos, rot_neg)
+        flick_t = max(flick_t, 30.0)
 
     thresholds = Thresholds(
         moving_translation_dps=round(moving_t, 2),
         still_translation_dps=round(min(still_t, moving_t), 2),
         moving_bob=None if bob_moving is None else round(bob_moving, 4),
         still_bob=None if bob_still is None else round(bob_still, 4),
-        own_shot_score=round(own_thr, 2),
         flick_dps=round(flick_t, 1),
     )
-
-    # Ergebnis mit den neuen Schwellen pro Clip-Art nachrechnen
-    per_label = {}
-    for label, shots in by_label.items():
-        if not shots:
-            continue
-        own = [e for e in shots if e.get("own_score") is not None and e["own_score"] >= thresholds.own_shot_score]
-        states = [classify_movement(e.get("translation_dps"), e.get("viewmodel"), thresholds) for e in shots]
-        expected = "moving" if label == "moving" else "still"
-        known = [s for s in states if s != "unclear"]
-        per_label[label] = {
-            "shots": len(shots),
-            "own_detected": round(len(own) / len(shots), 3),
-            "moving": states.count("moving"),
-            "still": states.count("still"),
-            "unclear": states.count("unclear"),
-            "correct": round(sum(1 for s in known if s == expected) / len(known), 3) if known else None,
-        }
-
+    per_label, failures = _evaluate(by_label, thresholds, own_mode)
+    if separation < MIN_SEPARATION:
+        failures.insert(0, f"Laufen und Stehen lassen sich nicht sicher trennen (Trennschärfe {separation:.0%}, "
+                           f"nötig {MIN_SEPARATION:.0%})")
+    aspect = _aspect(features)
+    if aspect is None:
+        failures.append("Die Clips haben unterschiedliche Seitenverhältnisse – alle im selben Format aufnehmen "
+                        "wie deine Matches")
+    hfovs = [f.hfov for f in features if f.hfov is not None]
     return {
-        "version": 1,
+        "version": CALIBRATION_VERSION,
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "passed": not failures,
+        "failures": failures,
         "thresholds": thresholds.to_dict(),
+        "hfov_deg": round(float(np.median(hfovs)), 1) if hfovs else None,
+        "aspect": None if aspect is None else round(aspect, 3),
+        "own_mode": own_mode,
         "report": {
-            "own_shot": {"threshold": thresholds.own_shot_score, "accuracy": round(own_acc, 3)},
             "translation": {"still": thresholds.still_translation_dps, "moving": thresholds.moving_translation_dps,
-                            "accuracy": round(trans_acc, 3)},
+                            "accuracy": round(separation, 3)},
             "viewmodel": {"used": bob_moving is not None, "accuracy": None if bob_acc is None else round(bob_acc, 3)},
             "flick": {"threshold": thresholds.flick_dps, "accuracy": None if flick_acc is None else round(flick_acc, 3)},
             "per_label": per_label,
-            "warnings": warnings,
         },
-        "clips": [{"video": f.video.name, "label": f.label, "shots": len(f.shots)} for f in features],
+        "clips": [{"video": f.video.name, "label": f.label, "shots": len(f.shots), "fingerprint": f.fingerprint}
+                  for f in features],
+        "validation": None,
     }
+
+
+def validate(
+    clips: dict[str, list[Path]],
+    settings: Settings,
+    progress: Callable[[float, str], None] | None = None,
+) -> dict:
+    """Prüft die aktive Kalibrierung an neuen, separaten Aufnahmen und speichert das Ergebnis."""
+    path = settings.calibration_path
+    state = load_calibration(path)
+    if not state.calibrated:
+        raise CalibrationError(f"Keine bestandene Kalibrierung vorhanden. {state.reason or ''}".strip())
+    if not clips.get("still") or not clips.get("moving"):
+        raise CalibrationError("Für die Prüfung braucht es mindestens je einen neuen Clip „stehend“ und „im Laufen“.")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    known = {c["fingerprint"]: c["video"] for c in data.get("clips", []) if c.get("fingerprint")}
+    features, by_label = _collect(clips, settings, progress, known=known)
+    per_label, failures = _evaluate(by_label, state.thresholds, data.get("own_mode", settings.own_shot_mode))
+    aspect = _aspect(features)
+    if aspect is None or (state.aspect is not None and state.for_aspect(aspect) is not state):
+        failures.insert(0, "Die Prüf-Clips haben ein anderes Seitenverhältnis als die Kalibrier-Clips – "
+                           "beide im Format deiner Matches aufnehmen")
+    validation = {
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "passed": not failures,
+        "failures": failures,
+        "per_label": per_label,
+        "clips": [{"video": f.video.name, "label": f.label, "shots": len(f.shots), "fingerprint": f.fingerprint}
+                  for f in features],
+    }
+    data["validation"] = validation
+    save_calibration(data, path)
+    return validation
+
+
+def _aspect(features: list[ClipFeatures]) -> float | None:
+    """Gemeinsames Seitenverhältnis der Clips (None, wenn sie sich unterscheiden)."""
+    aspects = [f.aspect for f in features if f.aspect is not None]
+    if not aspects:
+        return None
+    if max(aspects) - min(aspects) > ASPECT_TOLERANCE:
+        return None
+    return float(np.median(aspects))
 
 
 def save_calibration(result: dict, path: Path) -> None:
@@ -236,41 +324,63 @@ def _pct(value: float | None) -> str:
     return "–" if value is None else f"{value * 100:.0f} %"
 
 
-def format_report(result: dict) -> str:
-    rep, thr = result["report"], result["thresholds"]
-    lines = [
-        "Kalibrierung abgeschlossen",
-        "",
-        f"Eigene Schüsse erkennen:  Schwelle {thr['own_shot_score']:.2f}  · Genauigkeit {_pct(rep['own_shot']['accuracy'])}",
-        f"Laufen vs. Stehen:        still ≤ {thr['still_translation_dps']:.1f} °/s, bewegt ≥ {thr['moving_translation_dps']:.1f} °/s"
-        f"  · Genauigkeit {_pct(rep['translation']['accuracy'])}",
-        f"Waffen-Wippen:            {'wird genutzt' if rep['viewmodel']['used'] else 'nicht genutzt'}"
-        f"  · Genauigkeit {_pct(rep['viewmodel']['accuracy'])}",
-        f"Flick-Erkennung:          ab {thr['flick_dps']:.0f} °/s  · Genauigkeit {_pct(rep['flick']['accuracy'])}",
-        "",
-        f"{'Clip-Art':<22}{'Schüsse':>8}{'eigen erkannt':>15}{'bewegt':>8}{'still':>7}{'unklar':>8}{'richtig':>9}",
-    ]
-    for label, row in rep["per_label"].items():
+def _table(per_label: dict) -> list[str]:
+    lines = [f"{'Clip-Art':<22}{'Schüsse':>8}{'bestätigt':>11}{'bewegt':>8}{'still':>7}{'unklar':>8}{'richtig':>9}"]
+    for label, row in per_label.items():
         lines.append(
-            f"{LABELS[label]:<22}{row['shots']:>8}{_pct(row['own_detected']):>15}{row['moving']:>8}"
+            f"{LABELS[label]:<22}{row['shots']:>8}{_pct(row['own_detected']):>11}{row['moving']:>8}"
             f"{row['still']:>7}{row['unclear']:>8}{_pct(row['correct']):>9}"
         )
-    if rep["warnings"]:
-        lines += ["", "Hinweise:"] + [f"- {w}" for w in rep["warnings"]]
+    return lines
+
+
+def format_report(result: dict) -> str:
+    rep, thr = result["report"], result["thresholds"]
+    status = "BESTANDEN – Schwellen werden verwendet" if result["passed"] else "NICHT BESTANDEN – Schwellen werden NICHT verwendet"
+    lines = [
+        f"Kalibrierung: {status}",
+        "",
+        f"Laufen vs. Stehen:  still ≤ {thr['still_translation_dps']:.1f} °/s, bewegt ≥ {thr['moving_translation_dps']:.1f} °/s"
+        f"  · Trennschärfe {_pct(rep['translation']['accuracy'])}",
+        f"Waffen-Wippen:      {'wird genutzt' if rep['viewmodel']['used'] else 'nicht genutzt'}",
+        f"Flick-Erkennung:    ab {thr['flick_dps']:.0f} °/s",
+        f"Sichtfeld:          {result['hfov_deg']} °" if result.get("hfov_deg") else "Sichtfeld:          nicht geschätzt (Flick-Clip hilft)",
+        "",
+        *_table(rep["per_label"]),
+    ]
+    if result["failures"]:
+        lines += ["", "Nicht erfüllt:"] + [f"- {f}" for f in result["failures"]]
+    else:
+        lines += ["", "Nächster Schritt: mit NEUEN Aufnahmen prüfen (`python -m coach validate …`). "
+                      "Erst danach gibt der Report Coaching-Urteile."]
+    return "\n".join(lines)
+
+
+def format_validation(validation: dict) -> str:
+    status = "BESTANDEN – Coaching-Urteile sind freigeschaltet" if validation["passed"] else "NICHT BESTANDEN – keine Urteile"
+    lines = [f"Prüfung an separaten Aufnahmen: {status}", "", *_table(validation["per_label"])]
+    if validation["failures"]:
+        lines += ["", "Nicht erfüllt:"] + [f"- {f}" for f in validation["failures"]]
     return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
 # HUD-Check: Zeigt, welche Bildbereiche die Analyse verwendet
 # ---------------------------------------------------------------------------
-def hud_check(video: Path, t: float, settings: Settings, out: Path, detect: bool = True) -> tuple[Path, dict | None]:
-    """Zeichnet die Bereiche ein. Mit `detect` werden Waffe/Munition wie in der Analyse automatisch gesucht."""
-    weapon_roi = ammo_roi = heat = None
-    detection = None
-    if detect and settings.auto_hud:
-        info = probe_video(video)
-        if info.has_audio:
-            found = detect_hud_regions(info, analyze_audio(video).shot_candidates(settings.max_shot_candidates))
-            weapon_roi, ammo_roi, heat = found.weapon_roi, found.ammo_roi, found.heat
-            detection = found.to_dict()
-    return save_hud_overlay(video, t, settings, out, weapon_roi, ammo_roi, heat, width=10_000), detection
+def hud_check(video: Path, t: float, settings: Settings, out: Path) -> tuple[Path, dict]:
+    """Zeichnet Spielbild, erkannte Bereiche, gelesene Munition und Sichtfeld in ein Frame."""
+    info = probe_video(video)
+    candidates = analyze_audio(video).shot_candidates(settings.max_shot_candidates) if info.has_audio else []
+    state = load_calibration(settings.calibration_path)
+    setup, diagnostics = prepare_setup(info, candidates, settings, state.hfov_deg)
+    path = save_hud_overlay(video, t, settings, out, setup, diagnostics.get("heat"), width=10_000)
+    summary = {
+        "ammo_value": read_ammo_at(extract_frame(video, t), setup),
+        "geometry": setup.geometry.to_dict(),
+        "hfov_deg": round(setup.hfov_deg, 1),
+        "sources": setup.sources,
+        "ammo_votes": diagnostics.get("ammo_votes"),
+        "weapon_roi": [round(v, 3) for v in setup.weapon_roi],
+        "ammo_roi": [round(v, 3) for v in setup.ammo_roi],
+    }
+    return path, summary

@@ -52,7 +52,8 @@ SHOT_MOVEMENT = {"moving": "in Bewegung", "still": "im Stillstand", "unclear": "
 SHOTS_STATUS = {
     "no_audio": "Das Video enthält keine Tonspur.",
     "no_candidates": "In der Tonspur wurden keine Schussgeräusche gefunden.",
-    "no_own_shots": "Kein eigener Schuss erkennbar – Waffen-/Munitionsbereich mit `python -m coach hud-check` prüfen.",
+    "ammo_unreadable": "Die Munitionsanzeige war nicht lesbar – ohne sie werden keine eigenen Schüsse gezählt.",
+    "no_own_shots": "Bei keinem Schussgeräusch ist die Munition gesunken – kein eigener Schuss bestätigt.",
     "unmeasurable": "Bei keinem eigenen Schuss ließ sich die Bewegung davor sicher messen.",
 }
 
@@ -62,34 +63,47 @@ def _pct(value: float) -> str:
 
 
 def _shots_lines(metric: dict) -> list[str]:
+    validated = metric.get("validated", False)
     lines = [
         "",
-        "## Schüsse in Bewegung",
+        "## Schüsse in Bewegung" + ("" if validated else " (experimentell)"),
         "",
-        "Eigene Schüsse werden am Rückstoß und an der Munitionsanzeige erkannt. Für jeden Schuss wird die "
-        "Bewegung kurz davor gemessen: Kameradrehung (Maus) zählt nicht, nur Körperbewegung (Laufen, Gehen, Springen).",
+        "Ein Geräusch zählt nur als eigener Schuss, wenn die Munition direkt danach sinkt – Nachladen und "
+        "Gegnerschüsse fallen raus. Gemessen wird die Körperbewegung unmittelbar vor dem Schuss; "
+        "Kameradrehung (Maus) zählt nicht.",
         "",
     ]
+    if not validated:
+        lines += [f"_Noch nicht an deinen Aufnahmen geprüft – kein Urteil. {metric.get('calibration_note') or ''}_", ""]
     if status := SHOTS_STATUS.get(metric["status"]):
         lines += [status, ""]
     lines.append(
-        f"- {metric['own_shots']} eigene Schüsse von {metric['candidates']} Schussgeräuschen"
+        f"- {metric['own_shots']} eigene Schüsse (per Munition bestätigt) von {metric['candidates']} Schussgeräuschen"
         f" · {metric['measured']} gemessen · {metric['unclear']} unklar"
     )
+    if metric.get("reload_sounds"):
+        lines.append(f"- {metric['reload_sounds']} Nachlade-Geräusche erkannt und nicht gezählt")
     if metric["measured"]:
         lines.append(f"- {metric['moving']} in Bewegung, {metric['still']} im Stillstand"
                      f" → **{_pct(metric['moving_ratio'])} in Bewegung**")
+    if metric.get("median_stop_ms") is not None:
+        lines.append(f"- Stopp im Mittel {metric['median_stop_ms']} ms vor dem Schuss")
     if metric.get("flicks"):
         lines.append(f"- {metric['flicks']} {'Schuss' if metric['flicks'] == 1 else 'Schüsse'} direkt nach einem Flick")
-    lines.append("- Schwellen kalibriert" if metric.get("calibrated")
-                 else "- Schwellen nicht kalibriert (`python -m coach calibrate`)")
+    if setup := metric.get("setup"):
+        geo = setup["geometry"]
+        x0, y0, x1, y1 = geo["content"]
+        lines.append(f"- Spielbild {x1 - x0}×{y1 - y0} ({geo['aspect']}:1)"
+                     f"{', Balken abgeschnitten' if geo['letterboxed'] else ''} · Sichtfeld {setup['hfov_deg']}°"
+                     f" ({setup['sources'].get('hfov')}) · Munitionsanzeige lesbar bei "
+                     f"{_pct(metric['ammo']['readable_ratio'])} der Geräusche")
     if events := metric.get("events"):
         lines += ["", "### Eigene Schüsse", ""]
-        lines += [
-            f"- {fmt_time(e['time'])} · {SHOT_MOVEMENT.get(e['movement'], 'unklar')}"
-            + (" · nach Flick" if e.get("flick") else "")
-            for e in events
-        ]
+        for e in events:
+            ammo = e.get("ammo") or [None, None]
+            ammo_text = f" · Munition {ammo[0]} → {ammo[1]}" if ammo[0] is not None and ammo[1] is not None else ""
+            lines.append(f"- {fmt_time(e['time'])} · {SHOT_MOVEMENT.get(e['movement'], 'unklar')}"
+                         + (" · nach Flick" if e.get("flick") else "") + ammo_text)
     return [*lines, ""]
 
 

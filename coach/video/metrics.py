@@ -6,17 +6,18 @@ from pathlib import Path
 from typing import Callable
 
 from coach.config import Settings
-from coach.video.hud_detect import HudDetection, detect_hud_regions
+from coach.video.hud_detect import prepare_setup
 from coach.video.hud_overlay import save_hud_overlay
 from coach.video.probe import VideoError, VideoInfo
-from coach.video.shots import Thresholds, analyze_shots, classify_movement
+from coach.video.shots import CalibrationState, Thresholds, analyze_shots, classify_movement
 
 MAX_EVENTS = 500
-# Schüsse mit höchstens diesem Abstand gehören zu einer Salve (Vandal ~0,10 s, Phantom ~0,09 s)
+# Bestätigte eigene Schüsse mit höchstens diesem Abstand bilden eine Salve (Vandal ~0,10 s)
 BURST_GAP = 0.22
 # So lange wackelt die Waffe nach einem Schuss vom Rückstoß – Waffen-Wippen ist dann kein Laufsignal
 RECOIL_SETTLE = 0.4
 DIRECTIONS = ("lateral", "forward", "vertical", "diagonal")
+MIN_READABLE = 0.2  # darunter gilt die Munitionsanzeige im Video als unlesbar
 
 
 def _shot_type(size: int) -> str:
@@ -37,17 +38,9 @@ def ignore_bob_after_recoil(own: list[dict], thr: Thresholds) -> None:
 
 
 def group_shots(events: list[dict]) -> list[dict]:
-    """Ergänzt Salven: Mitten im Spray verdeckt der Rückstoß des vorigen Schusses den nächsten,
-    deshalb zählen Geräusche direkt nach einem eigenen Schuss mit. Danach Gruppen bilden."""
-    ordered = sorted(events, key=lambda e: e["time"])
-    last_own = float("-inf")
-    for e in ordered:
-        if not e["own"] and e["time"] - last_own <= BURST_GAP:
-            e["own"] = True
-            e["own_source"] = "salve"
-        if e["own"]:
-            last_own = e["time"]
-    own = [e for e in ordered if e["own"]]
+    """Bildet Salven aus bestätigten eigenen Schüssen. Unbestätigte Geräusche werden NICHT
+    nachträglich zu eigenen Schüssen – jede Kugel muss ihre eigene Munitionsänderung haben."""
+    own = sorted((e for e in events if e["own"]), key=lambda e: e["time"])
     groups: list[list[dict]] = []
     for e in own:
         if groups and e["time"] - groups[-1][-1]["time"] <= BURST_GAP:
@@ -66,49 +59,58 @@ def shot_metrics(
     info: VideoInfo,
     candidates: list[float],
     settings: Settings,
-    thresholds: Thresholds | None = None,
-    calibrated: bool = False,
+    calibration: CalibrationState | Thresholds | None = None,
     thumbnail_dir: Path | None = None,
     progress: Callable[[float], None] | None = None,
     hud_preview: Path | None = None,
 ) -> dict:
-    """Schüsse in Bewegung: nur eigene Schüsse, Bewegung kurz davor, Flicks getrennt gezählt."""
-    thr = thresholds or Thresholds()
+    """Schüsse in Bewegung: nur per Munition bestätigte eigene Schüsse, Bewegung direkt davor."""
+    if isinstance(calibration, Thresholds):
+        calibration = CalibrationState(thresholds=calibration)
+    state = calibration or CalibrationState()
+    thr = state.thresholds
     report = progress or (lambda _f: None)
     events: list[dict] = []
-    hud = HudDetection(None, None, 0.0, 0)
-    weapon_roi, ammo_roi = settings.weapon_roi, settings.ammo_roi
+    steps = []
+    readable_ratio = 0.0
+    setup = diagnostics = None
     if info.has_audio and candidates:
-        if settings.auto_hud:
-            hud = detect_hud_regions(info, candidates, progress=lambda f: report(0.15 * f))
-            weapon_roi = hud.weapon_roi or weapon_roi
-            ammo_roi = hud.ammo_roi or ammo_roi
-        events = analyze_shots(
-            info, candidates,
-            weapon_roi=weapon_roi, ammo_roi=ammo_roi,
-            minimap_roi=settings.minimap_roi, killfeed_roi=settings.killfeed_roi,
-            hfov_deg=settings.hfov_deg, thresholds=thr, thumbnail_dir=thumbnail_dir,
-            progress=lambda f: report(0.15 + 0.85 * f),
-        )
+        setup, diagnostics = prepare_setup(info, candidates, settings, state.hfov_deg,
+                                           progress=lambda f: report(0.2 * f))
+        matching = state.for_aspect(setup.geometry.aspect)
+        if matching is not state:  # anderes Format als bei der Kalibrierung
+            state, thr = matching, matching.thresholds
+            if setup.sources.get("hfov") == "calibration":
+                setup.hfov_deg, setup.sources["hfov"] = settings.hfov_deg, "config"
+        analysis = analyze_shots(info, candidates, setup, thr, own_mode=settings.own_shot_mode,
+                                 thumbnail_dir=thumbnail_dir, progress=lambda f: report(0.2 + 0.8 * f))
+        events, steps, readable_ratio = analysis.events, analysis.steps, analysis.readable_ratio
     report(1.0)
     own = group_shots(events)
     ignore_bob_after_recoil(own, thr)
-    if hud_preview is not None and info.width:
-        # Frame kurz vor dem ersten eigenen Schuss zeigt Waffe und Munitionsanzeige
+
+    preview_name = None
+    if hud_preview is not None and setup is not None:
         t = max(0.0, own[0]["time"] - 0.1) if own else info.duration / 2
         try:
-            save_hud_overlay(info.path, t, settings, hud_preview, weapon_roi, ammo_roi, hud.heat)
+            save_hud_overlay(info.path, t, settings, hud_preview, setup, diagnostics.get("heat"))
+            preview_name = hud_preview.name
         except VideoError:
-            hud_preview = None
+            preview_name = None
+
     known = [e for e in own if e["movement"] != "unclear"]
     moving = [e for e in known if e["movement"] == "moving"]
     firsts = [e for e in known if e.get("first")]
     first_moving = sum(1 for e in firsts if e["movement"] == "moving")
     groups = {e["group"]: e for e in own if e.get("first")}
+    stops = [e["stopped_ms"] for e in known if e["movement"] == "still" and e.get("stopped_ms") is not None]
+    ammo_mode = settings.own_shot_mode != "spike"
     if not info.has_audio:
         status = "no_audio"
     elif not events:
         status = "no_candidates"
+    elif ammo_mode and readable_ratio < MIN_READABLE:
+        status = "ammo_unreadable"
     elif not own:
         status = "no_own_shots"
     elif not known:
@@ -116,20 +118,33 @@ def shot_metrics(
     else:
         status = "ok"
     return {
-        "version": 3,
+        "version": 4,
         "status": status,
-        "calibrated": calibrated,
+        "experimental": not state.validated,
+        "calibrated": state.calibrated,
+        "validated": state.validated,
+        "calibration_note": state.reason,
+        "own_mode": settings.own_shot_mode,
         "thresholds": thr.to_dict(),
-        "hud": {
-            **hud.to_dict(),
-            "source": "auto" if hud.found else "config",
-            "weapon_roi_used": [round(float(v), 3) for v in weapon_roi],
-            "ammo_roi_used": [round(float(v), 3) for v in ammo_roi],
-            "preview": hud_preview.name if hud_preview is not None and hud_preview.exists() else None,
+        "setup": None if setup is None else {
+            "geometry": setup.geometry.to_dict(),
+            "hfov_deg": round(setup.hfov_deg, 1),
+            "sources": setup.sources,
+            "weapon_roi": [round(float(v), 3) for v in setup.weapon_roi],
+            "ammo_roi": [round(float(v), 3) for v in setup.ammo_roi],
+            "ammo_votes": diagnostics.get("ammo_votes"),
+            "static_fraction": diagnostics.get("static_fraction"),
+            "preview": preview_name,
+        },
+        "ammo": {
+            "readable_ratio": round(readable_ratio, 3),
+            "shot_steps": sum(1 for s in steps if s.kind == "shot"),
+            "reloads": sum(1 for s in steps if s.kind == "reload"),
+            "switches": sum(1 for s in steps if s.kind == "switch"),
         },
         "candidates": len(events),
         "own_shots": len(own),
-        "from_salvo": sum(1 for e in own if e.get("own_source") == "salve"),
+        "reload_sounds": sum(1 for e in events if e.get("ammo_change") == "reload"),
         "other_sounds": sum(1 for e in events if e["own"] is False),
         "unverified": sum(1 for e in events if e["own"] is None),
         "measured": len(known),
@@ -140,6 +155,7 @@ def shot_metrics(
         "first_measured": len(firsts),
         "first_moving": first_moving,
         "first_moving_ratio": first_moving / len(firsts) if firsts else None,
+        "median_stop_ms": sorted(stops)[len(stops) // 2] if stops else None,
         "flicks": sum(1 for e in own if e["flick"]),
         "directions": {
             **{d: sum(1 for e in moving if e.get("direction") == d) for d in DIRECTIONS},

@@ -33,7 +33,7 @@ from coach.video.hud import find_killfeed_events
 from coach.video.metrics import shot_metrics
 from coach.video.moments import Moment, build_moments
 from coach.video.probe import VideoInfo, probe_video
-from coach.video.shots import load_thresholds
+from coach.video.shots import load_calibration
 
 log = logging.getLogger(__name__)
 
@@ -304,11 +304,11 @@ class Analyzer:
         local = self.backend is None
         shot_task = None
         if local:
-            thresholds, calibrated = load_thresholds(self.settings.calibration_path)
+            calibration = load_calibration(self.settings.calibration_path)
 
             def shot_task(candidates: list[float], prog: Callable[[float], None]) -> dict:
                 return shot_metrics(
-                    info, candidates, self.settings, thresholds, calibrated,
+                    info, candidates, self.settings, calibration,
                     thumbnail_dir=frames_dir, progress=prog, hud_preview=frames_dir / "hud.jpg",
                 )
 

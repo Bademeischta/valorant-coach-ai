@@ -17,6 +17,7 @@ from coach.jobs import JobRunner, JobStore
 from coach.pipeline import Analyzer
 from coach.pro_library import ProLibrary
 from coach.report_md import to_markdown
+from coach.video.shots import load_calibration
 
 WEB_DIR = Path(__file__).parent / "web"
 FRAME_NAME = re.compile(r"^(m\d{2}_f\d{1,2}|s\d{4}|hud)\.jpg$")
@@ -83,7 +84,8 @@ def create_app(settings: Settings | None = None, analyzer_factory=None) -> FastA
             "version": __version__,
             "backend": settings.llm_backend,
             "has_model": settings.llm_backend == "local" and settings.local_model_path.is_file(),
-            "calibrated": settings.calibration_path.is_file(),
+            **{f"calibration_{k}": v for k, v in load_calibration(settings.calibration_path).to_dict().items()},
+            "calibrated": load_calibration(settings.calibration_path).calibrated,
             "max_moments": settings.max_moments,
             "max_upload_mb": settings.max_upload_mb,
             "maps": sorted(knowledge.maps().keys()),
@@ -228,31 +230,24 @@ def create_app(settings: Settings | None = None, analyzer_factory=None) -> FastA
     # --------------------------------------------------------- Kalibrierung
     @app.get("/api/calibration")
     def get_calibration() -> dict:
-        path = settings.calibration_path
-        if not path.is_file():
-            return {"calibrated": False, "result": None}
-        try:
-            return {"calibrated": True, "result": json.loads(path.read_text(encoding="utf-8"))}
-        except (OSError, ValueError):
-            return {"calibrated": False, "result": None}
+        state = load_calibration(settings.calibration_path)
+        data = None
+        if settings.calibration_path.is_file():
+            try:
+                data = json.loads(settings.calibration_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                data = None
+        return {**state.to_dict(), "result": data}
 
     @app.delete("/api/calibration", status_code=204)
     def reset_calibration() -> None:
         settings.calibration_path.unlink(missing_ok=True)
 
-    @app.post("/api/calibration", status_code=201)
-    async def start_calibration(
-        still: list[UploadFile] | None = File(None),
-        moving: list[UploadFile] | None = File(None),
-        counter_strafe: list[UploadFile] | None = File(None),
-        flick: list[UploadFile] | None = File(None),
-    ) -> dict:
-        uploads = {"still": still or [], "moving": moving or [], "counter_strafe": counter_strafe or [],
-                   "flick": flick or []}
+    async def _labeled_upload(kind: str, uploads: dict[str, list[UploadFile]]) -> dict:
         if not uploads["still"] or not uploads["moving"]:
             raise HTTPException(400, "Mindestens ein Clip „stehend“ und ein Clip „im Laufen“ wird gebraucht.")
         count = sum(len(v) for v in uploads.values())
-        job = store.create("calibration", f"{count} Range-Clips", clips={})
+        job = store.create(kind, f"{count} Range-Clips", clips={})
         clips: dict[str, list[str]] = {}
         try:
             for label, files in uploads.items():
@@ -266,9 +261,33 @@ def create_app(settings: Settings | None = None, analyzer_factory=None) -> FastA
         runner.submit(job["id"])
         return store.get(job["id"])
 
+    @app.post("/api/calibration", status_code=201)
+    async def start_calibration(
+        still: list[UploadFile] | None = File(None),
+        moving: list[UploadFile] | None = File(None),
+        counter_strafe: list[UploadFile] | None = File(None),
+        flick: list[UploadFile] | None = File(None),
+    ) -> dict:
+        return await _labeled_upload("calibration", {"still": still or [], "moving": moving or [],
+                                                     "counter_strafe": counter_strafe or [], "flick": flick or []})
+
+    @app.post("/api/calibration/validate", status_code=201)
+    async def start_validation(
+        still: list[UploadFile] | None = File(None),
+        moving: list[UploadFile] | None = File(None),
+        counter_strafe: list[UploadFile] | None = File(None),
+        flick: list[UploadFile] | None = File(None),
+    ) -> dict:
+        if not load_calibration(settings.calibration_path).calibrated:
+            raise HTTPException(409, "Zuerst eine Kalibrierung bestehen, dann mit neuen Aufnahmen prüfen.")
+        return await _labeled_upload("validation", {"still": still or [], "moving": moving or [],
+                                                    "counter_strafe": counter_strafe or [], "flick": flick or []})
+
     @app.get("/api/calibration/jobs/{job_id}")
     def get_calibration_job(job_id: str) -> dict:
-        job = get_job(job_id, "calibration")
+        job = store.get(job_id)
+        if job is None or job.get("kind") not in ("calibration", "validation"):
+            raise HTTPException(404, "Job nicht gefunden.")
         return {"job": job, "result": store.result(job_id) if job["status"] == "done" else None}
 
     @app.get("/api/pro/jobs/{job_id}")

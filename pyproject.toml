@@ -25,7 +25,7 @@ valorant-coach = "coach.__main__:main"
 include = ["coach*"]
 
 [tool.setuptools.package-data]
-coach = ["knowledge/*.md", "knowledge/*.yaml", "web/*"]
+coach = ["knowledge/*.md", "knowledge/*.yaml", "web/*", "video/*.npz"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

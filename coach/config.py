@@ -72,6 +72,14 @@ class Settings(BaseSettings):
     max_shot_candidates: int = 3000
     # Waffen-/Munitionsbereich pro Video automatisch suchen (Fallback: die Kästen oben)
     auto_hud: bool = True
+    # Für welches Seitenverhältnis die HUD-Kästen oben gelten. Bei anderen Formaten (z.B. 1920×1324)
+    # werden sie umgerechnet. 0 = nicht umrechnen (wenn du die Kästen selbst für dein Format setzt).
+    hud_reference_aspect: float = 16 / 9
+    # Sichtfeld aus den Kameradrehungen im Video schätzen (sonst hfov_deg bzw. aus der Kalibrierung)
+    auto_fov: bool = True
+    # "ammo": eigener Schuss nur bei fallender Munition (Standard).
+    # "spike": Notfall ohne lesbare Munitionsanzeige – zählt auch Nachladen, experimentell.
+    own_shot_mode: str = "ammo"
 
     # --- Upload ---------------------------------------------------------
     max_upload_mb: int = 8192
