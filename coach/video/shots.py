@@ -577,7 +577,7 @@ def evaluate_movement(t: float, samples: list[Sample], camera: Camera, mask: np.
     """Bewegung unmittelbar vor dem Schuss – das letzte messbare Bildpaar entscheidet."""
     event: dict = {
         "movement": "unclear", "rotation_dps": None, "translation_dps": None, "viewmodel": None,
-        "flick": None, "direction": None, "stopped_ms": None, "pair_end_ms": None,
+        "flick": None, "direction": None, "stopped_ms": None, "pair_end_ms": None, "tracks": None,
     }
     pre = [s for s in samples if t - PRE_WINDOW <= s.pts <= t - GUARD]
     motion = end = start = None
@@ -601,6 +601,7 @@ def evaluate_movement(t: float, samples: list[Sample], camera: Camera, mask: np.
         viewmodel=None if bob is None else round(bob, 3),
         flick=motion.rotation_dps >= thr.flick_dps,
         pair_end_ms=round((t - end.pts) * 1000),
+        tracks=motion.tracks,
     )
     event["movement"] = classify_movement(motion.translation_dps, bob, thr, motion.rotation_dps)
     if event["movement"] == "moving":

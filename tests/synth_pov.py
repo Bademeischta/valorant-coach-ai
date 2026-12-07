@@ -55,6 +55,8 @@ class Scenario:
     # Arm/Ärmel des Waffenmodells: strukturiert, bewegt sich NICHT mit der Kamera und zuckt beim Schuss
     # nicht (liegt daher außerhalb des automatisch erkannten Waffenbereichs) – wie Teile echter HUDs
     arm: bool = False
+    # Bewegter Range-Bot: strukturiertes Ziel, das im Bild hin und her läuft (unabhängig von der Kamera)
+    bot: bool = False
 
     def ammo_at(self, t: float) -> int:
         events = sorted([(s, "shot", 0) for s in self.own_shots] + [(r, "reload", n) for r, n in self.reloads])
@@ -149,6 +151,12 @@ def _draw_overlay(frame: np.ndarray, t: float, cam: CameraState, scenario: Scena
         cv2.line(frame, (x0 + ox, 240 + oy), (x1 + ox, 320 + oy), (120, 125, 130), 3)
     if any(0 <= t - s < 0.04 for s in scenario.own_shots):
         cv2.circle(frame, (px(462) + ox, 220 + oy), 26, (180, 240, 255), -1)
+    if scenario.bot:
+        bx = int(frame.shape[1] * (0.30 + 0.12 * np.sin(2 * np.pi * 0.7 * t)))
+        by = int(frame.shape[0] * 0.30)
+        bw, bh = frame.shape[1] // 9, frame.shape[0] // 4
+        tex = _arm_texture(frame.shape[1], frame.shape[0])
+        frame[by:by + bh, bx:bx + bw] = tex[:bh, :bw]
     if scenario.arm:
         arm = np.array([[px(x), y + oy_hud] for x, y in [[150, 300], [230, 215], [440, 200], [460, 300]]], dtype=np.int32)
         region = np.zeros(frame.shape[:2], np.uint8)

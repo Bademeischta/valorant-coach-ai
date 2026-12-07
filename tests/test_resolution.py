@@ -126,3 +126,17 @@ def test_static_arm_does_not_turn_rotation_into_movement(tmp_path, name, expecte
     events = [e for e in analyze_shots(info, candidates, setup).events if e["own"]]
     assert len(events) == len(shots)
     assert [e["movement"] for e in events] == [expected] * len(shots), events
+
+
+def test_standing_clip_with_moving_bot_masks_nothing_and_stays_still(tmp_path):
+    # Steht die Kamera, sieht die ganze Welt "statisch" aus. Würde sie als Overlay ausgeblendet,
+    # blieben nur bewegte Range-Bots übrig – deren Bewegung wirkte wie eigene Bewegung.
+    shots = [round(1.0 + 0.55 * k, 2) for k in range(8)]
+    video = sp.render(sp.Scenario(shots[-1] + 0.7, sp.still(), own_shots=shots, arm=True, bot=True, height=442,
+                                  hfov=91.4), tmp_path / "bot.mp4")
+    info = probe_video(video)
+    candidates = analyze_audio(video).shot_candidates(100)
+    setup, _ = prepare_setup(info, candidates, Settings(_env_file=None))
+    assert setup.static_mask is None and "static_overlay" not in setup.sources
+    events = [e for e in analyze_shots(info, candidates, setup).events if e["own"]]
+    assert len(events) == len(shots) and all(e["movement"] == "still" for e in events), events

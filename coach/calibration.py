@@ -58,6 +58,7 @@ class ClipFeatures:
     aspect: float | None = None
     ammo: dict = field(default_factory=dict)  # Diagnose: Lesbarkeit, Kugeln laut Munition, Ton-Versatz
     hfov_estimate: float | None = None        # Schätzung aus dem Video (nur zur Kontrolle)
+    static_fraction: float | None = None      # ausgeblendeter Anteil (Arm, Waffe, HUD), falls angewendet
 
 
 def fingerprint(path: Path) -> str:
@@ -112,7 +113,8 @@ def collect_clip(path: Path, label: str, settings: Settings, fp: str = "") -> Cl
         "av_offset_ms": round(analysis.av_offset * 1000),
     }
     return ClipFeatures(label, path, fp, analysis.events, setup.hfov_deg, setup.geometry.aspect, ammo,
-                        diagnostics.get("hfov_estimate"))
+                        diagnostics.get("hfov_estimate"),
+                        diagnostics.get("static_fraction") if setup.static_mask is not None else None)
 
 
 def best_split(positive: list[float], negative: list[float]) -> tuple[float, float]:
@@ -304,7 +306,7 @@ def calibrate(
     )
     per_label, failures = _evaluate(by_label, thresholds, own_mode, _ammo_totals(features))
     if separation < MIN_SEPARATION:
-        failures.insert(0, f"Laufen und Stehen lassen sich nicht sicher trennen (Trennschärfe {separation:.0%}, "
+        failures.insert(0, f"Laufen und Stehen lassen sich nicht sicher trennen (Trennschärfe {separation:.1%}, "
                            f"nötig {MIN_SEPARATION:.0%})")
     aspect = _aspect(features)
     if aspect is None:
@@ -369,9 +371,10 @@ def _clip_info(f: ClipFeatures) -> dict:
     return {"video": f.video.name, "label": f.label, "shots": len(f.shots), "fingerprint": f.fingerprint,
             "aspect": None if f.aspect is None else round(f.aspect, 3), "ammo": f.ammo,
             "hfov_estimate": None if f.hfov_estimate is None else round(f.hfov_estimate, 1),
-            # Messwerte der bestätigten Schüsse: [Zeit, Parallaxe °/s, Drehung °/s, Waffen-Wippen]
-            "measurements": [[e["time"], e.get("translation_dps"), e.get("rotation_dps"), e.get("viewmodel")]
-                             for e in f.shots if e.get("own")]}
+            # Messwerte der bestätigten Schüsse: [Zeit, Parallaxe °/s, Drehung °/s, Waffen-Wippen, Punkte]
+            "measurements": [[e["time"], e.get("translation_dps"), e.get("rotation_dps"), e.get("viewmodel"),
+                              e.get("tracks")] for e in f.shots if e.get("own")],
+            "static_fraction": f.static_fraction}
 
 
 def _aspect(features: list[ClipFeatures]) -> float | None:
@@ -437,7 +440,7 @@ def format_report(result: dict) -> str:
         f"Kalibrierung: {status}",
         "",
         f"Laufen vs. Stehen:  still ≤ {thr['still_translation_dps']:.1f} °/s, bewegt ≥ {thr['moving_translation_dps']:.1f} °/s"
-        f"  · Trennschärfe {_pct(rep['translation']['accuracy'])}",
+        f"  · Trennschärfe {rep['translation']['accuracy'] * 100:.1f} %",
         f"Waffen-Wippen:      {'wird genutzt' if rep['viewmodel']['used'] else 'nicht genutzt'}",
         f"Flick-Erkennung:    ab {thr['flick_dps']:.0f} °/s",
         f"Drehausgleich:      {thr.get('rotation_leak', 0) * 100:.1f} % der Drehgeschwindigkeit",

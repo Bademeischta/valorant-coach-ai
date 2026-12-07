@@ -799,7 +799,7 @@ function calibrationResult(result) {
       result.passed ? "" : " Diese Schwellen werden nicht verwendet."),
     failureList(result.failures),
     h("div", { class: "stat-grid cal-stats" },
-      h("div", { class: "stat" }, h("b", {}, pctOrDash(rep.translation.accuracy)), h("span", {}, "Trennschärfe Laufen/Stehen (nötig 90 %)")),
+      h("div", { class: "stat" }, h("b", {}, Number.isFinite(rep.translation.accuracy) ? `${(rep.translation.accuracy * 100).toFixed(1).replace(".", ",")} %` : "–"), h("span", {}, "Trennschärfe Laufen/Stehen (nötig 90 %)")),
       h("div", { class: "stat" }, h("b", {}, result.hfov_deg ? `${result.hfov_deg}°` : "–"), h("span", {}, "Sichtfeld")),
       h("div", { class: "stat" }, h("b", {}, rep.viewmodel.used ? "ja" : "nein"), h("span", {}, "Waffen-Wippen genutzt"))),
     labelTable(rep.per_label),

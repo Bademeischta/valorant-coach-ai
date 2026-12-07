@@ -25,12 +25,14 @@ from coach.video.geometry import adapt_roi, crop_roi, detect_content, estimate_h
 from coach.video.probe import VideoInfo
 from coach.video.shots import (
     CROSSHAIR_ROI,
+    Camera,
     GUARD,
     POST_WINDOW,
     PRE_WINDOW,
     Sample,
     ShotSetup,
     _partner,
+    robust_rotation,
     scene_mask,
     track_points,
     walk_windows,
@@ -49,8 +51,8 @@ MIN_AMMO_VOTES = 2
 STATIC_TOLERANCE = 6       # Grauwerte: so nah am Median gilt ein Pixel als unverändert
 STATIC_SHARE = 0.85        # … in mindestens diesem Anteil der Frames → Overlay, Arm, Waffe
 STATIC_TEXTURE = 20.0      # mittlerer Gradient, ab dem eine Stelle Struktur hat
-MIN_STATIC_FRAMES = 20
-MAX_STATIC_FRAMES = 400
+MIN_STATIC_FRAMES = 12
+STATIC_CAMERA_FLOW = 2.0   # px Bildbewegung allein durch Drehung → Bildpaar zählt für die Overlay-Erkennung
 MAX_STATIC_FRACTION = 0.35
 
 
@@ -151,6 +153,11 @@ def ammo_from_votes(boxes: list[tuple[int, int, int, int]], search_size: tuple[i
     return (to_x(x0), to_y(y0), to_x(x1), to_y(y1)), len(best)
 
 
+def _texture(img: np.ndarray) -> np.ndarray:
+    base = img.astype(np.float32)
+    return cv2.blur(cv2.magnitude(cv2.Sobel(base, cv2.CV_32F, 1, 0), cv2.Sobel(base, cv2.CV_32F, 0, 1)), (5, 5))
+
+
 def prepare_setup(
     info: VideoInfo,
     candidates: list[float],
@@ -182,7 +189,11 @@ def prepare_setup(
     grid = _grid(size)
     base_mask = scene_mask([defaults["minimap"], defaults["killfeed"], defaults["weapon"], defaults["ammo"]], size)
     maps: list[np.ndarray] = []
-    statics: list[np.ndarray] = []
+    # Overlay-Statistik aus Bildpaaren mit Kameradrehung: Anteil "unverändert" und Struktur pro Pixel
+    unchanged_sum = np.zeros((size[1], size[0]), np.float32)
+    texture_sum = np.zeros((size[1], size[0]), np.float32)
+    static_pairs = [0]
+    rule_camera = Camera(size[0], size[1], rule_hfov)
     pairs: list[tuple[np.ndarray, np.ndarray]] = []
     votes: list[tuple[int, int, int, int]] = []
     search_size = [0, 0]
@@ -205,16 +216,28 @@ def prepare_setup(
         pre = [s for s in samples if t - PRE_WINDOW <= s.pts <= t - GUARD]
         post = [s for s in samples if t + 0.12 <= s.pts <= t + POST_WINDOW]
         if pre:
-            # Mehrere Frames pro Fenster: Während einer Drehung ändert sich die Welt, Arm und HUD nicht
-            statics.extend(f.scene for f in pre[::2])
             # Für das Sichtfeld mehrere Bildpaare im Fenster: Ist der Ton versetzt, liegt die Drehung
             # (z.B. ein Flick) nicht direkt vor dem Geräusch.
             for end in pre[::-2][:3]:
                 start = _partner(pre, end)
-                if start is not None:
-                    tracked = track_points(start.scene, end.scene, base_mask)
-                    if tracked is not None:
-                        pairs.append(tracked)
+                if start is None:
+                    continue
+                tracked = track_points(start.scene, end.scene, base_mask)
+                if tracked is None:
+                    continue
+                pairs.append(tracked)
+                # Overlay-Erkennung nur aus Bildpaaren, in denen sich die Kamera DREHT: Dann ändert sich
+                # jeder strukturierte Weltpunkt von Frame zu Frame (egal wie weit weg), Arm/Waffe/HUD
+                # nicht. Steht die Kamera, sähe sonst die ganze Welt "statisch" aus – übrig blieben
+                # bewegte Range-Bots, deren Bewegung wie eigene Bewegung wirkte.
+                a, b = tracked
+                rotation, _ = robust_rotation(rule_camera.bearings(a), rule_camera.bearings(b))
+                predicted = rule_camera.project(rule_camera.bearings(a) @ rotation.T)
+                if np.median(np.linalg.norm(predicted - a, axis=1)) >= STATIC_CAMERA_FLOW:
+                    diff = np.abs(end.scene.astype(np.int16) - start.scene.astype(np.int16))
+                    np.add(unchanged_sum, diff <= STATIC_TOLERANCE, out=unchanged_sum)
+                    np.add(texture_sum, _texture(end.scene), out=texture_sum)
+                    static_pairs[0] += 1
         if pre and post:
             # Frühestes Frame vor und eines deutlich nach dem Geräusch: so fällt der Schuss auch dann
             # dazwischen, wenn Ton und Bild der Aufnahme um bis zu ~0,2 s versetzt sind.
@@ -250,18 +273,12 @@ def prepare_setup(
             else:
                 setup.hfov_deg, setup.sources["hfov"] = rule_hfov, "valorant"
 
-    if len(statics) >= MIN_STATIC_FRAMES:
+    if static_pairs[0] >= MIN_STATIC_FRAMES:
         # "Meistens unverändert" statt "nie verändert": Waffe und Arm zucken bei Schüssen und wippen
-        # beim Laufen, stehen aber die meiste Zeit an derselben Stelle.
-        step = max(1, len(statics) // MAX_STATIC_FRAMES)
-        stack = np.stack(statics[::step]).astype(np.int16)
-        median = np.median(stack, axis=0)
-        unchanged = (np.abs(stack - median) <= STATIC_TOLERANCE).mean(axis=0)
-        # Nur strukturierte Stellen zählen: Einfarbige Flächen sehen immer gleich aus, liefern aber
-        # ohnehin keine Verfolgungspunkte.
-        base = median.astype(np.float32)
-        grad = cv2.magnitude(cv2.Sobel(base, cv2.CV_32F, 1, 0), cv2.Sobel(base, cv2.CV_32F, 0, 1))
-        textured = cv2.blur(grad, (5, 5)) > STATIC_TEXTURE
+        # beim Laufen, stehen aber die meiste Zeit an derselben Stelle. Nur strukturierte Stellen
+        # zählen: Einfarbige Flächen sehen immer gleich aus, liefern aber keine Verfolgungspunkte.
+        unchanged = unchanged_sum / static_pairs[0]
+        textured = texture_sum / static_pairs[0] > STATIC_TEXTURE
         static = cv2.dilate(((unchanged >= STATIC_SHARE) & textured).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
         fraction = float(static[base_mask > 0].mean()) if (base_mask > 0).any() else 0.0
         diagnostics["static_fraction"] = round(fraction, 3)
